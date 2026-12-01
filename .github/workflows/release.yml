@@ -141,8 +141,12 @@ jobs:
           toolchain: 1.100.0
           targets: wasm32-wasip2
 
+      # Host paths remapped (sieve#56), so the asset can be rebuilt byte for
+      # byte from the tag on another machine.
       - name: Build the component
-        run: cargo build --locked --release --target wasm32-wasip2
+        run: |
+          w=$(scripts/build-component.sh "$PWD/target")
+          sha256sum "$w"
 
       - name: Fetch pinned wasmtime
         run: |
