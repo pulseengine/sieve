@@ -327,7 +327,9 @@ every change owner-review (layer repositories, private configuration), and
 file is read at merge-base, at head and at the base branch's tip, so
 dropping a rule is still reviewed under the old one, a rule the base branch
 gained after the pull request branched off applies to it, and editing the
-file is itself R0.
+file is itself R0. sieve's own file makes the classifier code (`src/review.rs`,
+`src/gitrepo.rs`, `src/repo.rs`, `src/main.rs`) owner-review as well. A
+changed path that is not UTF-8 gives owner-review.
 
 The verdict alone enforces nothing. The review-gate check that does
 (REQ-040) is advisory on sieve until no agent host can act as the owner's

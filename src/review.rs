@@ -267,6 +267,13 @@ fn run(root: &Path, base: &str, head: &str) -> Outcome {
             }
         }
         let changed = crate::gitrepo::diff_names(root, base, head)?;
+        // diff_names renders a non-UTF-8 path lossily, and the lossy name
+        // finds no blob, so a content rule would silently miss it.
+        if let Some(p) = changed.iter().find(|p| p.contains('\u{FFFD}')) {
+            return Err(format!(
+                "changed path is not UTF-8 (or contains U+FFFD): {p}"
+            ));
+        }
         let mut pair = |p: &str| crate::gitrepo::blob_pair(root, base, head, p);
         evaluate(&rules, &changed, &mut pair)
     };

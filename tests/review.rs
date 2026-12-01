@@ -362,6 +362,59 @@ fn every_failure_gives_owner_review() {
 
 // rivet: verifies REQ-039
 #[test]
+fn sieve_reviews_changes_to_its_own_classifier() {
+    // sieve's committed .github/sieve-review.toml, applied to a fixture
+    let own = include_str!("../.github/sieve-review.toml");
+    for p in [
+        "src/review.rs",
+        "src/gitrepo.rs",
+        "src/repo.rs",
+        "src/main.rs",
+    ] {
+        let name = format!("own-{}", p.replace('/', "-"));
+        owner(
+            &name,
+            &[(".github/sieve-review.toml", own), (p, "// a\n")],
+            &[(p, "// b\n")],
+            "repo:owner_paths",
+        );
+    }
+}
+
+// rivet: verifies REQ-039
+#[test]
+fn a_non_utf8_path_fails_closed() {
+    use std::os::unix::ffi::OsStrExt;
+    let (d, _, _) = repo("non-utf8", &[], &[]);
+    let base = git(&d, &["rev-parse", "HEAD"]);
+    // Through the index, since some file systems (APFS) refuse the name.
+    fs::write(d.join("blob"), "cosign sign-blob x\n").unwrap();
+    let blob = git(&d, &["hash-object", "-w", "blob"]);
+    fs::remove_file(d.join("blob")).unwrap();
+    let mut info = std::ffi::OsString::from(format!("100644,{blob},"));
+    info.push(std::ffi::OsStr::from_bytes(b"scripts/sign-\xff.sh"));
+    let o = Command::new("git")
+        .arg("update-index")
+        .arg("--add")
+        .arg("--cacheinfo")
+        .arg(&info)
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    git(&d, &["commit", "-qm", "non-utf8"]);
+    let head = git(&d, &["rev-parse", "HEAD"]);
+    let (code, v) = review(&d, &base, &head);
+    assert_eq!(code, Some(0));
+    assert_eq!(v["verdict"], "owner-review", "{v}");
+    assert!(
+        v["error"].as_str().unwrap_or("").contains("not UTF-8"),
+        "{v}"
+    );
+}
+
+// rivet: verifies REQ-039
+#[test]
 fn usage_and_print_rules() {
     let o = Command::new(BIN).args(["review"]).output().unwrap();
     assert_eq!(o.status.code(), Some(2));
