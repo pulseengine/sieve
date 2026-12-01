@@ -88,8 +88,13 @@ jobs:
           echo "SIEVE_WASMTIME=$d/wasmtime-$WASMTIME_VERSION-x86_64-linux/wasmtime" >> "$GITHUB_ENV"
       - name: build the WASI component
         run: |
-          CARGO_TARGET_DIR=target/wasi cargo build --locked --release --target wasm32-wasip2
-          echo "SIEVE_WASM=$PWD/target/wasi/wasm32-wasip2/release/sieve.wasm" >> "$GITHUB_ENV"
+          w=$(scripts/build-component.sh)
+          sha256sum "$w"
+          echo "SIEVE_WASM=$w" >> "$GITHUB_ENV"
+      # sieve#56: the component is byte-identical when built from another
+      # path with another CARGO_HOME; an unmapped build must differ.
+      - name: component is reproducible
+        run: scripts/repro-check.sh "$SIEVE_WASM"
       - name: corpus under the component (byte-identical to native)
         run: |
           test -x "$SIEVE_WASMTIME" && test -s "$SIEVE_WASM"
@@ -137,10 +142,11 @@ jobs:
       - name: build native and the component, fuse it
         run: |
           cargo build --locked
-          CARGO_TARGET_DIR=target/wasi cargo build --locked --release --target wasm32-wasip2
+          w=$(scripts/build-component.sh)
+          sha256sum "$w"
           "$KILN" --version; "$MELD" --version
           f="$RUNNER_TEMP/fused"; mkdir -p "$f"
-          "$MELD" fuse --memory multi --reproducible target/wasi/wasm32-wasip2/release/sieve.wasm \
+          "$MELD" fuse --memory multi --reproducible "$w" \
             -o "$f/sieve.fused.wasm" --emit-import-map "$f/map.json"
           sha256sum "$f/sieve.fused.wasm"
           { echo "FUSED=$f/sieve.fused.wasm"; echo "IMPORT_MAP=$f/map.json"; } >> "$GITHUB_ENV"
