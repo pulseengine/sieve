@@ -331,9 +331,34 @@ file is itself R0. sieve's own file makes the classifier code (`src/review.rs`,
 `src/gitrepo.rs`, `src/repo.rs`, `src/main.rs`) owner-review as well. A
 changed path that is not UTF-8 gives owner-review.
 
-The verdict alone enforces nothing. The review-gate check that does
-(REQ-040) is advisory on sieve until no agent host can act as the owner's
-account.
+The verdict alone enforces nothing. `sieve review-gate` (REQ-040) decides
+from the verdict and the pull request's API data whether it may merge:
+
+```sh
+sieve review-gate --verdict review.json --pr pr.json --reviews reviews.json \
+  --activity activity.json --owner <login> [--rulesets rulesets.json]
+```
+
+merge-on-green passes. owner-review passes only when the owner's latest
+deciding review (APPROVED, CHANGES_REQUESTED or DISMISSED; a comment does not
+decide) is APPROVED on the head commit, the author is not the owner's
+account, and the push that produced the head (repository activity API) was
+not the owner's. Approvals by anyone else, the agents' App included, are
+never counted. With `--rulesets`, any bypass actor blocks. A verdict for
+another commit, or missing data, blocks. Exit 0 pass, 1 blocked, 2 usage,
+3 refused.
+
+`.github/workflows/review-gate.yml` runs it on sieve's pull requests:
+- **Advisory, not required.** It posts as GitHub Actions, so a pull request
+  could add its own workflow with a job of the same name. It becomes
+  enforceable once a dedicated App posts the check from a main-only
+  environment and the ruleset binds the context to that App, and only after
+  no agent host can act as the owner's account.
+- **Safe by construction.** It runs from the base branch's definition on a
+  hosted runner, builds sieve from the base commit, and reads the pull
+  request only as git objects and API data.
+- **Owner login.** It comes from the repository variable `REVIEW_GATE_OWNER`;
+  unset, the gate blocks.
 
 ## Drift under churn (REQ-037)
 

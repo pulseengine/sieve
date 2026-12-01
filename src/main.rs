@@ -5,6 +5,7 @@ mod check;
 mod classify;
 mod config;
 mod equivalence;
+mod gate;
 mod gitrepo;
 mod graph;
 mod lex;
@@ -51,11 +52,18 @@ USAGE:
                 [--format json|text]
   sieve review --base <sha> [--head <sha>] [--root <dir>] [--format json|text]
   sieve review --print-rules [--format json|text]
+  sieve review-gate --verdict <review.json> --pr <pr.json> --reviews <reviews.json>
+                    --activity <activity.json> --owner <login> [--rulesets <rulesets.json>]
+                    [--format json|text]
   sieve --version | --help
 
 review: exit 0 with merge-on-green or owner-review (sieve.review.v1); any
 error gives owner-review. The fleet rules are built in (--print-rules);
 .github/sieve-review.toml can add rules, never remove one.
+review-gate: exit 0 pass, 1 blocked, 2 usage, 3 refused (unreadable input).
+owner-review passes only on the owner's APPROVED review of the head commit,
+on a pull request neither authored nor last pushed by the owner; approvals
+by others are never counted. merge-on-green passes.
 
 classify: exit 0 with a verdict (run_all included); exit 2 on a usage or
 config error. Every failure selects everything; nothing selects nothing.
@@ -126,6 +134,11 @@ struct Args {
     results: Option<String>,
     costs: Option<String>,
     print_rules: bool,
+    pr: Option<String>,
+    reviews: Option<String>,
+    activity: Option<String>,
+    rulesets: Option<String>,
+    owner: Option<String>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -157,6 +170,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         results: None,
         costs: None,
         print_rules: false,
+        pr: None,
+        reviews: None,
+        activity: None,
+        rulesets: None,
+        owner: None,
     };
     while let Some(flag) = it.next() {
         let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
@@ -172,6 +190,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--depinfo" => a.depinfo.push(val("--depinfo")?),
             "--explain" => a.explain = true,
             "--print-rules" => a.print_rules = true,
+            "--pr" => a.pr = Some(val("--pr")?),
+            "--reviews" => a.reviews = Some(val("--reviews")?),
+            "--activity" => a.activity = Some(val("--activity")?),
+            "--rulesets" => a.rulesets = Some(val("--rulesets")?),
+            "--owner" => a.owner = Some(val("--owner")?),
             "--record" => a.record = Some(val("--record")?),
             "--old" => a.old = Some(val("--old")?),
             "--old-arg" => a.old_args.push(val("--old-arg")?),
@@ -253,6 +276,7 @@ fn run() -> ExitCode {
         "equivalence",
         "observe",
         "review",
+        "review-gate",
     ]
     .contains(&argv[0].as_str())
     {
@@ -263,6 +287,17 @@ fn run() -> ExitCode {
         Err(e) => return usage_error(&e),
     };
     let root = PathBuf::from(a.root.clone().unwrap_or_else(|| ".".into()));
+    if a.cmd == "review-gate" {
+        return gate::cmd(
+            a.verdict.as_deref(),
+            a.pr.as_deref(),
+            a.reviews.as_deref(),
+            a.activity.as_deref(),
+            a.rulesets.as_deref(),
+            a.owner.as_deref(),
+            a.format.as_deref(),
+        );
+    }
     if a.cmd == "review" {
         return review::cmd(
             &root,
