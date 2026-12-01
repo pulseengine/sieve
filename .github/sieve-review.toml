@@ -1,0 +1,5 @@
+# sieve's own additions to the fleet review rules (REQ-039). The fleet list
+# covers the rule file; here the code that applies it is owner-review too,
+# so a change cannot make `sieve review` say merge-on-green by editing the
+# classifier instead of the rules.
+owner_paths = ["src/review.rs", "src/gitrepo.rs", "src/repo.rs", "src/main.rs"]

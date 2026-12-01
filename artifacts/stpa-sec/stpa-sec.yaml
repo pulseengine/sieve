@@ -87,3 +87,47 @@ artifacts:
     description: "sieve.toml, snapshots and fingerprints, .github/** and toolchain pins are run-all paths; gate (b) refuses env overrides of the classifier's inputs. Amended (owner, 2026-11-20; see the requirement deriving from this one): an opt-in, git-mode-only exception for a leaf-workflow edit that leaves everything outside jobs:, every classifier job and every job's gating keys unchanged; the classifier wiring itself still selects everything."
     links:
       - {type: prevents-sec-hazard, target: SH-003}
+
+  - id: SL-003
+    type: sec-loss
+    title: A change to the signing, release or protection path merges without the owner's review
+    status: draft
+    description: >
+      An agent-authored pull request that edits a release workflow, a cosign
+      or attestation step, branch protection, a layer pin, the private
+      configuration or an advisory ignore merges on green checks alone. The
+      fleet's trust anchors then change without the one person accountable
+      for them seeing the change.
+    fields:
+      cia-impact: [integrity]
+      stakeholders: [owner, consumer-repo-maintainers, downstream-users]
+
+  - id: SH-004
+    type: sec-hazard
+    title: An owner-review change is mergeable without the owner's approval of its current head
+    status: draft
+    description: >
+      Nothing distinguishes a high-risk pull request from a routine one, or
+      the distinction is advisory only (a label), or the approval it relies
+      on can be produced by an agent (a count of approvals, the owner's
+      token on an agent host, an approval of an older head).
+    fields:
+      cia-impact: [integrity]
+      severity: high
+    links:
+      - {type: leads-to-sec-loss, target: SL-003}
+
+  - id: SSC-004
+    type: sec-constraint
+    title: An owner-review change must not merge without the owner's approval of its current head, enforced by a check that can fail
+    status: draft
+    description: >
+      One fleet rule list, shipped in the signed sieve release, decides
+      merge-on-green or owner-review per pull request, failing closed. A
+      required check passes an owner-review pull request only with an
+      APPROVED review by the owner's login on the head commit, on a pull
+      request neither authored nor last pushed by the owner's login. Planted
+      controls per rule class and per approval failure mode prove both can
+      fail. Owner decision via pulseengine.eu, 2026-12-01.
+    links:
+      - {type: prevents-sec-hazard, target: SH-004}

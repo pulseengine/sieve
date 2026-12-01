@@ -953,3 +953,83 @@ artifacts:
     links:
       - {type: satisfies, target: REQ-031}
       - {type: satisfies, target: REQ-010}
+
+  - id: REQ-039
+    type: requirement
+    title: sieve review labels a change merge-on-green or owner-review from one fleet rule list, failing closed
+    status: implemented
+    release: v0.5.0
+    description: >
+      `sieve review --base <sha> [--head <sha>]` reads the changed paths and,
+      for content rules, each changed file's text at merge-base and head. It
+      prints a sieve.review.v1 verdict: merge-on-green or owner-review, with
+      every matching rule and the path or line that matched. The rules ship
+      inside the binary (src/review-rules.toml), so the fleet has one copy,
+      delivered by the signed release and the layer pin. `--print-rules`
+      prints the effective list. A repository can add rules in
+      .github/sieve-review.toml (`all = true`, `owner_paths`) but cannot
+      remove or narrow one; that file is itself an owner-review path. Any
+      error (unreadable git data, a malformed rules or repo file) gives
+      owner-review. Classes: R0 the gate and its rules; R1 signing and
+      release; R2 protection; R3 layer pins; R4/R5 whole repo via
+      `all = true`; R6 any workflow edit (until a sandbox signal exists);
+      R7 advisory ignores. A planted fixture per class must give owner-review,
+      a docs-only change merge-on-green.
+    fields:
+      priority: must
+      category: functional
+      progress: >
+        2026-12-01: src/review.rs and src/review-rules.toml; tests/review.rs
+        plants a change per class (R0, R1 by path and by content, including
+        a removed cosign step, R2, R3, R6, R7 by path and by added line,
+        repo all and owner_paths, a dropped `all`) and routine changes
+        (docs, code, prose naming an advisory, a plain script). Removing R3
+        from the compiled rules turns r3_layer_pins red. Errors (unknown
+        repo-file key, unresolvable base, no git) give owner-review.
+        Security review fixes: the repo file is also read at the base tip;
+        R6 covers .github/actions/ and action.y(a)ml; R1 content covers
+        actions, *.sh, Makefile, justfile; R7 flags any added RUSTSEC- line
+        (continuation lines), counts line copies, and markers match any case.
+        Dropping the base-tip read turns its fixture red.
+    links:
+      - {type: satisfies, target: SSC-004}
+
+  - id: REQ-040
+    type: requirement
+    title: review-gate passes an owner-review pull request only on the owner's approval of its current head
+    status: draft
+    release: v0.5.0
+    description: >
+      The review-gate check evaluates the pull request's metadata (author,
+      head SHA, the pusher of the head, reviews, the ruleset's bypass
+      actors) against the review verdict. merge-on-green passes. owner-review
+      passes only when the owner's login has an APPROVED review whose
+      commit_id is the head SHA, the author is not the owner's login, the
+      recorded pusher of the head is not the owner's login, and no agent
+      identity is a bypass actor. Approvals are never counted. Missing data
+      fails. It runs from the base branch's definition and never executes
+      the pull request's code. Advisory on sieve until the owner's token is
+      proven unreadable on every agent host (smithy's census).
+    fields:
+      priority: must
+      category: functional
+    links:
+      - {type: satisfies, target: SSC-004}
+
+  - id: FEAT-012
+    type: feature
+    title: Risk-based review classifier and gate (merge-on-green or owner-review)
+    status: draft
+    release: v0.5.0
+    description: >
+      Acceptance: every class fixture gives owner-review and a docs-only
+      change merge-on-green; each approval failure mode (none, stale head,
+      non-owner, any count of other approvals, owner-authored, owner-pushed,
+      agent bypass actor) fails the gate and a current owner approval on an
+      App-authored PR passes; the gate runs advisory on sieve. Kill: the
+      approval can be produced by an agent identity, or the rule list
+      exists in more than one copy.
+    fields: {phase: phase-2}
+    links:
+      - {type: satisfies, target: REQ-039}
+      - {type: satisfies, target: REQ-040}
