@@ -1,0 +1,45 @@
+# The fleet's review rules (REQ-039): which changes need the owner's review
+# before they merge. This is the only copy. It is compiled into sieve, so it
+# reaches every repository through the signed release and the layer pin;
+# `sieve review --print-rules` prints it. A repository may add rules in
+# .github/sieve-review.toml but cannot remove or narrow these.
+#
+# Patterns: "dir/" matches everything under dir; a pattern with a "/" is a
+# wildcard (* and ?) over the whole path; a pattern without one matches the
+# file name at any depth.
+schema = "sieve.review-rules.v1"
+
+[[rule]]
+id = "R0"
+title = "the review gate and its rules"
+paths = [".github/sieve-review.toml", ".github/workflows/review-gate.yml", "src/review-rules.toml"]
+
+[[rule]]
+id = "R1"
+title = "signing and release"
+paths = ["release.yml", "release.yaml", "scripts/release-*"]
+# a workflow or script that signs, attests or mints OIDC tokens, before or after the change
+content = { files = [".github/workflows/*", "scripts/*"], any = ["cosign", "attest", "sigstore", "id-token: write"] }
+
+[[rule]]
+id = "R2"
+title = "branch protection, rulesets and required contexts"
+paths = [".github/required-contexts.txt", "CODEOWNERS", ".github/rulesets/", ".github/settings.yml", "sieve.toml"]
+
+[[rule]]
+id = "R3"
+title = "layer and toolchain pins"
+paths = ["varve.toml", "varve-realms.toml", "rust-toolchain.toml", "rust-toolchain"]
+
+[[rule]]
+id = "R6"
+title = "workflow edits (every one, until a sandbox signal exists)"
+paths = [".github/workflows/"]
+
+[[rule]]
+id = "R7"
+title = "advisory ignores"
+paths = ["deny.toml", "audit.toml", ".cargo/audit.toml"]
+# an added line that ignores a RustSec advisory where ignores take effect:
+# workflows, scripts, Makefiles and TOML config (not tests or prose)
+added_lines = { files = [".github/*", "scripts/*", "*.sh", "Makefile", "justfile", "*.toml"], except = ["docs/"], all = ["RUSTSEC-", "ignore"] }

@@ -10,6 +10,7 @@ mod graph;
 mod lex;
 mod observe;
 mod repo;
+mod review;
 mod runscan;
 mod workflows;
 
@@ -48,7 +49,13 @@ USAGE:
                     [--format json|text]
   sieve observe --config <sieve.toml> --verdict <classify.json> --results <jobs.json> [--costs <costs.json>]
                 [--format json|text]
+  sieve review --base <sha> [--head <sha>] [--root <dir>] [--format json|text]
+  sieve review --print-rules [--format json|text]
   sieve --version | --help
+
+review: exit 0 with merge-on-green or owner-review (sieve.review.v1); any
+error gives owner-review. The fleet rules are built in (--print-rules);
+.github/sieve-review.toml can add rules, never remove one.
 
 classify: exit 0 with a verdict (run_all included); exit 2 on a usage or
 config error. Every failure selects everything; nothing selects nothing.
@@ -118,6 +125,7 @@ struct Args {
     verdict: Option<String>,
     results: Option<String>,
     costs: Option<String>,
+    print_rules: bool,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -148,6 +156,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         verdict: None,
         results: None,
         costs: None,
+        print_rules: false,
     };
     while let Some(flag) = it.next() {
         let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
@@ -162,6 +171,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--control" => a.controls.push(val("--control")?),
             "--depinfo" => a.depinfo.push(val("--depinfo")?),
             "--explain" => a.explain = true,
+            "--print-rules" => a.print_rules = true,
             "--record" => a.record = Some(val("--record")?),
             "--old" => a.old = Some(val("--old")?),
             "--old-arg" => a.old_args.push(val("--old-arg")?),
@@ -195,7 +205,7 @@ fn version() -> String {
     )
 }
 
-fn usage_error(msg: &str) -> ExitCode {
+pub(crate) fn usage_error(msg: &str) -> ExitCode {
     eprintln!("sieve: {msg}\n\n{USAGE}");
     ExitCode::from(2)
 }
@@ -242,6 +252,7 @@ fn run() -> ExitCode {
         "check-workflows",
         "equivalence",
         "observe",
+        "review",
     ]
     .contains(&argv[0].as_str())
     {
@@ -252,6 +263,15 @@ fn run() -> ExitCode {
         Err(e) => return usage_error(&e),
     };
     let root = PathBuf::from(a.root.clone().unwrap_or_else(|| ".".into()));
+    if a.cmd == "review" {
+        return review::cmd(
+            &root,
+            a.base.as_deref(),
+            a.head.as_deref(),
+            a.format.as_deref(),
+            a.print_rules,
+        );
+    }
     let Some(cfg_arg) = a.config.clone() else {
         return usage_error("--config is required");
     };

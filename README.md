@@ -302,6 +302,35 @@ counted as zero. `merge_queue` decides `skipped_jobs_run_before_merge`.
 Without a merge queue, a skipped job first runs after the merge, on push to
 main.
 
+## Merge on green or owner review (REQ-039)
+
+`sieve review --base <sha> [--head <sha>]` says whether a change may merge
+once its checks pass (`merge-on-green`) or needs the owner's review first
+(`owner-review`), with each matching rule and the path or line that matched
+(`sieve.review.v1`). Any error gives owner-review.
+
+The rules ship inside sieve, so the fleet has one copy, delivered by the
+signed release and the layer pin; `sieve review --print-rules` prints them:
+
+| id | owner review for |
+|---|---|
+| R0 | the review gate and its rules |
+| R1 | `release.yml`, `scripts/release-*`, and any workflow or script that mentions cosign, attest, sigstore or `id-token: write` before or after the change |
+| R2 | `.github/required-contexts.txt`, CODEOWNERS, `.github/rulesets/`, `.github/settings.yml`, `sieve.toml` |
+| R3 | `varve.toml`, `varve-realms.toml`, `rust-toolchain(.toml)` |
+| R6 | every `.github/workflows/` edit, until a sandbox signal exists |
+| R7 | `deny.toml`, `audit.toml`, `.cargo/audit.toml`, and an added line ignoring a `RUSTSEC-` advisory in a workflow, script, Makefile, justfile or TOML file |
+
+A repository adds rules in `.github/sieve-review.toml`: `all = true` makes
+every change owner-review (layer repositories, private configuration), and
+`owner_paths = [...]` lists more paths. It cannot remove a fleet rule. The
+file is read at both merge-base and head, so dropping a rule is still
+reviewed under the old one, and editing it is itself R0.
+
+The verdict alone enforces nothing. The review-gate check that does
+(REQ-040) is advisory on sieve until no agent host can act as the owner's
+account.
+
 ## Drift under churn (REQ-037)
 
 A sieve.toml drifts two ways as the tree changes. Too narrow: a path moves
