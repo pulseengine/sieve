@@ -235,6 +235,21 @@ fn r6_any_workflow_edit() {
         &[(".github/workflows/ci.yml", "on: pull_request\n")],
         "R6",
     );
+    // composite actions steer workflows too
+    owner(
+        "r6-action-dir",
+        &[],
+        &[(".github/actions/setup/action.yml", "runs: x\n")],
+        "R6",
+    );
+    owner("r6-action-root", &[], &[("action.yaml", "runs: x\n")], "R6");
+    // markers match case-insensitively
+    owner(
+        "r1-case",
+        &[],
+        &[("scripts/pub.sh", "COSIGN sign-blob x\n")],
+        "R1",
+    );
 }
 
 // rivet: verifies REQ-039
@@ -248,6 +263,26 @@ fn r7_advisory_ignores() {
         &[(
             "scripts/audit.sh",
             "cargo audit --ignore RUSTSEC-2020-0071\n",
+        )],
+        "R7",
+    );
+    // the id on a continuation line, without the word "ignore"
+    owner(
+        "r7-continued",
+        &[("scripts/audit.sh", "cargo audit\n")],
+        &[(
+            "scripts/audit.sh",
+            "cargo audit --ignore \\\n  rustsec-2020-0071\n",
+        )],
+        "R7",
+    );
+    // an identical line already in the file cannot hide an added copy
+    owner(
+        "r7-duplicate",
+        &[("Makefile", "# was: --ignore RUSTSEC-2020-0071\naudit:\n\tcargo audit\n")],
+        &[(
+            "Makefile",
+            "# was: --ignore RUSTSEC-2020-0071\naudit:\n\tcargo audit\n# was: --ignore RUSTSEC-2020-0071\n",
         )],
         "R7",
     );
@@ -275,6 +310,27 @@ fn a_repository_can_add_rules_but_not_remove_them() {
         &[("keys/a.pub", "k\n")],
         "repo:owner_paths",
     );
+}
+
+// rivet: verifies REQ-039
+#[test]
+fn a_rule_the_target_branch_gained_after_branching_applies() {
+    // main: A, then C adds `all = true`; the pull request B branched at A
+    // and only edits the README. Neither merge-base nor head has the rule.
+    let (d, a, _) = repo("base-tip", &[], &[]);
+    git(&d, &["checkout", "-qb", "pr", &a]);
+    write(&d, &[("README.md", "# pr\n")]);
+    git(&d, &["commit", "-qam", "pr"]);
+    let b = git(&d, &["rev-parse", "HEAD"]);
+    git(&d, &["checkout", "-q", "main"]);
+    write(&d, &[(".github/sieve-review.toml", "all = true\n")]);
+    git(&d, &["add", "-A"]);
+    git(&d, &["commit", "-qm", "all"]);
+    let c = git(&d, &["rev-parse", "HEAD"]);
+    let (code, v) = review(&d, &c, &b);
+    assert_eq!(code, Some(0));
+    assert_eq!(v["verdict"], "owner-review", "{v}");
+    assert_eq!(rules(&v), ["repo:all"], "{v}");
 }
 
 // rivet: verifies REQ-039

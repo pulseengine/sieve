@@ -315,17 +315,19 @@ signed release and the layer pin; `sieve review --print-rules` prints them:
 | id | owner review for |
 |---|---|
 | R0 | the review gate and its rules |
-| R1 | `release.yml`, `scripts/release-*`, and any workflow or script that mentions cosign, attest, sigstore or `id-token: write` before or after the change |
+| R1 | `release.yml`, `scripts/release-*`, and any workflow, action, script, Makefile or justfile that mentions cosign, attest, sigstore or `id-token: write` (any case) before or after the change |
 | R2 | `.github/required-contexts.txt`, CODEOWNERS, `.github/rulesets/`, `.github/settings.yml`, `sieve.toml` |
 | R3 | `varve.toml`, `varve-realms.toml`, `rust-toolchain(.toml)` |
-| R6 | every `.github/workflows/` edit, until a sandbox signal exists |
-| R7 | `deny.toml`, `audit.toml`, `.cargo/audit.toml`, and an added line ignoring a `RUSTSEC-` advisory in a workflow, script, Makefile, justfile or TOML file |
+| R6 | every `.github/workflows/`, `.github/actions/` and `action.y(a)ml` edit, until a sandbox signal exists |
+| R7 | `deny.toml`, `audit.toml`, `.cargo/audit.toml`, and any added line naming a `RUSTSEC-` id (any case) in a workflow, action, script, Makefile, justfile or TOML file; a line counts as added when head has more copies of it than the merge-base |
 
 A repository adds rules in `.github/sieve-review.toml`: `all = true` makes
 every change owner-review (layer repositories, private configuration), and
 `owner_paths = [...]` lists more paths. It cannot remove a fleet rule. The
-file is read at both merge-base and head, so dropping a rule is still
-reviewed under the old one, and editing it is itself R0.
+file is read at merge-base, at head and at the base branch's tip, so
+dropping a rule is still reviewed under the old one, a rule the base branch
+gained after the pull request branched off applies to it, and editing the
+file is itself R0.
 
 The verdict alone enforces nothing. The review-gate check that does
 (REQ-040) is advisory on sieve until no agent host can act as the owner's

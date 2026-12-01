@@ -986,6 +986,11 @@ artifacts:
         (docs, code, prose naming an advisory, a plain script). Removing R3
         from the compiled rules turns r3_layer_pins red. Errors (unknown
         repo-file key, unresolvable base, no git) give owner-review.
+        Security review fixes: the repo file is also read at the base tip;
+        R6 covers .github/actions/ and action.y(a)ml; R1 content covers
+        actions, *.sh, Makefile, justfile; R7 flags any added RUSTSEC- line
+        (continuation lines), counts line copies, and markers match any case.
+        Dropping the base-tip read turns its fixture red.
     links:
       - {type: satisfies, target: SSC-004}
 

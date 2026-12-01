@@ -173,9 +173,11 @@ fn applies(t: &Text, path: &str) -> bool {
     t.files.iter().any(|p| path_matches(p, path)) && !t.except.iter().any(|p| path_matches(p, path))
 }
 
+/// Markers match case-insensitively: `rustsec-` and `Cosign` count too.
 fn line_hits(t: &Text, line: &str) -> bool {
-    (t.any.is_empty() || t.any.iter().any(|m| line.contains(m.as_str())))
-        && t.all.iter().all(|m| line.contains(m.as_str()))
+    let l = line.to_lowercase();
+    let has = |m: &String| l.contains(&m.to_lowercase());
+    (t.any.is_empty() || t.any.iter().any(has)) && t.all.iter().all(has)
 }
 
 fn excerpt(line: &str) -> String {
@@ -217,13 +219,21 @@ fn evaluate(rules: &[Rule], changed: &[String], pair: &mut Pair<'_>) -> Result<V
             }
             if let Some(t) = r.added_lines.as_ref().filter(|t| applies(t, path)) {
                 let (b, h) = pair(path)?;
-                let before: std::collections::HashSet<&str> =
-                    b.as_deref().unwrap_or("").lines().collect();
-                let hit = h
-                    .as_deref()
-                    .unwrap_or("")
-                    .lines()
-                    .find(|l| !before.contains(l) && line_hits(t, l));
+                // A line is added when head has more copies of it than the
+                // base, so an existing identical line cannot hide a new one.
+                let mut left: std::collections::HashMap<&str, usize> = Default::default();
+                for l in b.as_deref().unwrap_or("").lines() {
+                    *left.entry(l).or_default() += 1;
+                }
+                let hit = h.as_deref().unwrap_or("").lines().find(|l| {
+                    let n = left.entry(l).or_default();
+                    if *n > 0 {
+                        *n -= 1;
+                        false
+                    } else {
+                        line_hits(t, l)
+                    }
+                });
                 if let Some(l) = hit {
                     out.push(mk(Some(excerpt(l))));
                 }
@@ -246,8 +256,12 @@ struct Outcome {
 fn run(root: &Path, base: &str, head: &str) -> Outcome {
     let attempt = || -> Result<Vec<Match>, String> {
         let mut rules = parse_rules(RULES)?;
+        // The repository's rules at merge-base and head, and at the base tip:
+        // a rule the target branch gained after the pull request branched
+        // off still applies to it.
         let (rb, rh) = crate::gitrepo::blob_pair(root, base, head, REPO_FILE)?;
-        for (t, at) in [(rb, "merge-base"), (rh, "head")] {
+        let (_, rt) = crate::gitrepo::blob_pair(root, base, base, REPO_FILE)?;
+        for (t, at) in [(rb, "merge-base"), (rh, "head"), (rt, "base tip")] {
             if let Some(t) = t {
                 rules.extend(repo_rules(&t, at)?);
             }
