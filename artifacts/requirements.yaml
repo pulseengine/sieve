@@ -266,6 +266,9 @@ artifacts:
       runs-on selects self-hosted only when the event is not pull_request or
       the head repository is this repository; otherwise ubuntu-latest. No
       self-hosted job in a pull_request_target workflow.
+      review-gate.yml (the review gate) is the one pull_request_target workflow:
+      hosted runners only, base-commit checkout only, read-only token, no
+      secrets, each asserted in tests/workflows.rs.
     release: v0.1.0
     fields:
       priority: must
