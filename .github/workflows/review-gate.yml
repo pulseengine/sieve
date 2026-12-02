@@ -1,0 +1,71 @@
+name: review-gate
+
+# ADVISORY (REQ-040), not a required check. It posts as GitHub Actions, so a
+# pull request that adds its own workflow with a job of the same name could
+# spoof it; it becomes enforceable only when a dedicated App posts it from a
+# main-only environment and the ruleset binds the context to that App.
+#
+# Runs from the BASE branch's definition (pull_request_target) on a hosted
+# runner (never self-hosted, SSC-001). It builds sieve from the base commit
+# and reads the pull request's head only as git objects and API data: no
+# pull request code is checked out or executed.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: review-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: review-gate (advisory)
+    runs-on: ubuntu-24.04
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      OWNER_LOGIN: ${{ vars.REVIEW_GATE_OWNER }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: 1.100.0
+      - name: build sieve from the base commit
+        run: cargo build --locked --release
+      - name: fetch the pull request head as data
+        run: git fetch --no-tags origin "+refs/pull/$PR/head:refs/remotes/pr/head"
+      - name: review verdict
+        run: |
+          target/release/sieve review --base "$BASE_SHA" --head "$HEAD_SHA" --format json > "$RUNNER_TEMP/verdict.json"
+          cat "$RUNNER_TEMP/verdict.json"
+      - name: pull request data
+        run: |
+          r="repos/$GITHUB_REPOSITORY"
+          gh api "$r/pulls/$PR" > "$RUNNER_TEMP/pr.json"
+          gh api --paginate "$r/pulls/$PR/reviews" --jq '.[]' | jq -s . > "$RUNNER_TEMP/reviews.json"
+          # the branch name is untrusted: passed as an encoded field, never spliced into the URL
+          gh api -X GET "$r/activity" -f activity_type=push -f "ref=refs/heads/$HEAD_REF" -F per_page=100 > "$RUNNER_TEMP/activity.json"
+      - name: gate
+        run: |
+          test -n "$OWNER_LOGIN" || { echo "REVIEW_GATE_OWNER is not set: blocked"; exit 1; }
+          set +e
+          target/release/sieve review-gate --verdict "$RUNNER_TEMP/verdict.json" \
+            --pr "$RUNNER_TEMP/pr.json" --reviews "$RUNNER_TEMP/reviews.json" \
+            --activity "$RUNNER_TEMP/activity.json" --owner "$OWNER_LOGIN" | tee "$RUNNER_TEMP/gate.txt"
+          rc=${PIPESTATUS[0]}
+          { echo '```'; cat "$RUNNER_TEMP/gate.txt"; echo '```'; echo "advisory: spoofable until posted by the review-gate App"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

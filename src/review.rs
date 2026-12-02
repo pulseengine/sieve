@@ -275,7 +275,11 @@ fn run(root: &Path, base: &str, head: &str) -> Outcome {
             ));
         }
         let mut pair = |p: &str| crate::gitrepo::blob_pair(root, base, head, p);
-        evaluate(&rules, &changed, &mut pair)
+        let mut m = evaluate(&rules, &changed, &mut pair)?;
+        // the repository file is read at three revisions; report each match once
+        let mut seen = std::collections::HashSet::new();
+        m.retain(|x| seen.insert((x.rule.clone(), x.path.clone(), x.evidence.clone())));
+        Ok(m)
     };
     match attempt() {
         Ok(matches) => Outcome {

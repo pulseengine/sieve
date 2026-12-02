@@ -266,6 +266,9 @@ artifacts:
       runs-on selects self-hosted only when the event is not pull_request or
       the head repository is this repository; otherwise ubuntu-latest. No
       self-hosted job in a pull_request_target workflow.
+      review-gate.yml (the review gate) is the one pull_request_target workflow:
+      hosted runners only, base-commit checkout only, read-only token, no
+      secrets, each asserted in tests/workflows.rs.
     release: v0.1.0
     fields:
       priority: must
@@ -997,7 +1000,7 @@ artifacts:
   - id: REQ-040
     type: requirement
     title: review-gate passes an owner-review pull request only on the owner's approval of its current head
-    status: draft
+    status: implemented
     release: v0.5.0
     description: >
       The review-gate check evaluates the pull request's metadata (author,
@@ -1013,6 +1016,18 @@ artifacts:
     fields:
       priority: must
       category: functional
+      progress: >
+        2026-12-01: src/gate.rs (`sieve review-gate`), a pure evaluator;
+        tests/review_gate.rs plants each failure mode (no review, stale head,
+        CHANGES_REQUESTED, DISMISSED, only non-owner approvals in any number,
+        owner-authored, owner-pushed, no push record, a bypass actor, rulesets
+        without bypass data, a verdict for another commit, an unknown verdict)
+        and the passing cases, plus zwinger #77 recorded API data (App author
+        and pusher, commits authored as the owner). Disabling the head-commit
+        comparison turns every_missing_approval_blocks red. The workflow is
+        advisory and spoofable until a dedicated App posts the check (owner
+        decision pending); bypass actors are not readable with GITHUB_TOKEN
+        and are proposed for smithy's census.
     links:
       - {type: satisfies, target: SSC-004}
 

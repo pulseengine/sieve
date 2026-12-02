@@ -17,6 +17,10 @@ fn every_job_uses_the_fork_guard() {
     for e in fs::read_dir(&dir).unwrap() {
         let p = e.unwrap().path();
         let text = fs::read_to_string(&p).unwrap();
+        if p.file_name().unwrap() == "review-gate.yml" {
+            jobs += review_gate_runners(&text);
+            continue;
+        }
         assert!(
             !text.contains("pull_request_target"),
             "{} uses pull_request_target",
@@ -35,6 +39,65 @@ fn every_job_uses_the_fork_guard() {
         }
     }
     assert!(jobs > 0, "no jobs found: nothing was compared");
+}
+
+/// review-gate.yml is the one pull_request_target workflow (REQ-040): it runs
+/// from the base branch's definition so a pull request cannot edit its own
+/// gate. REQ-016 holds by construction: every runner is a hosted image, the
+/// only checkout is the base commit, the token is read-only and no secret is
+/// used, so no pull request code runs with any privilege. Returns the number
+/// of runs-on lines checked.
+fn review_gate_runners(text: &str) -> usize {
+    let hosted = regex::Regex::new(r"^(ubuntu|macos)-[A-Za-z0-9.-]+$").unwrap();
+    let code: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .collect();
+    assert!(
+        !code.iter().any(|l| l.contains("self-hosted")),
+        "review-gate.yml names self-hosted"
+    );
+    assert!(
+        !code.iter().any(|l| l.contains("secrets.")),
+        "review-gate.yml uses a secret"
+    );
+    for l in &code {
+        if let Some(r) = l.strip_prefix("ref: ") {
+            assert_eq!(
+                r, "${{ github.event.pull_request.base.sha }}",
+                "review-gate.yml checks out something other than the base commit"
+            );
+        }
+        if let Some(perm) = l.strip_suffix(": write") {
+            panic!("review-gate.yml grants {perm}: write");
+        }
+        assert!(!l.contains("write-all"), "review-gate.yml grants write-all");
+    }
+    assert!(
+        code.contains(&"permissions:") && code.contains(&"contents: read"),
+        "review-gate.yml must set read-only permissions explicitly"
+    );
+    let checkouts = code
+        .iter()
+        .filter(|l| l.contains("actions/checkout@"))
+        .count();
+    let refs = code.iter().filter(|l| l.starts_with("ref: ")).count();
+    assert_eq!(
+        checkouts, refs,
+        "review-gate.yml: every checkout must name the base commit"
+    );
+    let mut n = 0;
+    for l in &code {
+        if let Some(r) = l.strip_prefix("runs-on: ") {
+            n += 1;
+            assert!(
+                hosted.is_match(r),
+                "review-gate.yml: runs-on {r:?} is not a hosted image"
+            );
+        }
+    }
+    n
 }
 
 /// release.yml runs on GitHub-hosted images (see its header), so it must

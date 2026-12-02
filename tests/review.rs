@@ -310,6 +310,14 @@ fn a_repository_can_add_rules_but_not_remove_them() {
         &[("keys/a.pub", "k\n")],
         "repo:owner_paths",
     );
+    // read at merge-base, head and base tip, the rule is still reported once
+    let (d, b, h) = repo(
+        "repo-paths-once",
+        &[(".github/sieve-review.toml", "owner_paths = [\"keys/\"]\n")],
+        &[("keys/a.pub", "k\n")],
+    );
+    let (_, v) = review(&d, &b, &h);
+    assert_eq!(v["matches"].as_array().unwrap().len(), 1, "{v}");
 }
 
 // rivet: verifies REQ-039
