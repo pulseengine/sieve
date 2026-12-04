@@ -307,3 +307,24 @@ PR head b18859c and on main 9327979.
 Evidence: under wasmtime 50.0.3 the component smoke gate fails before the
 exit fix (an unknown flag exited 1, not 2) and passes after it; Test and
 rivet validate pass on main 1a66cfa and on #54's head d4f2bae.
+
+## v0.5.0 (prepared 2026-12-04)
+
+- `sieve review` (#61, REQ-039): merge-on-green or owner-review from one rule
+  list compiled into sieve (`--print-rules`), plus per-repository additions in
+  `.github/sieve-review.toml` read at merge-base, head and the base tip. Any
+  error gives owner-review.
+- `sieve review-gate` (#62, REQ-040): a pure evaluator over the pull request's
+  API data. owner-review passes only on the owner's approval of the head, on a
+  pull request neither authored nor pushed by the owner's account. It runs on
+  this repository as an advisory check; it is not enforcement until a
+  dedicated App posts it.
+- Reproducible WASI component across Linux hosts (#60): path remapping for the
+  checkout, CARGO_HOME and the Rust sysroot, with a CI gate that fails on an
+  unmapped build. macOS still differs (#56).
+- kiln job (#53): the corpus through the meld-fused component, advisory.
+- Dependencies: toml 1.2 (#46, #59), sha2 0.11 (#47), gix (#58); covalent
+  layer 2026.11.29 (#57).
+- README rewritten as a front page; the full reference moved to
+  docs/reference.md, and a replay of gale's last 50 merged pull requests is
+  in docs/replay-gale-2026-12-04.md.
