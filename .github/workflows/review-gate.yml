@@ -31,11 +31,13 @@ jobs:
   gate:
     name: review-gate (advisory)
     runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
     env:
       PR: ${{ github.event.pull_request.number }}
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
       OWNER_LOGIN: ${{ vars.REVIEW_GATE_OWNER }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,8 +63,9 @@ jobs:
           r="repos/$GITHUB_REPOSITORY"
           gh api "$r/pulls/$PR" > "$RUNNER_TEMP/pr.json"
           gh api --paginate "$r/pulls/$PR/reviews" --jq '.[]' | jq -s . > "$RUNNER_TEMP/reviews.json"
-          # the branch name is untrusted: passed as an encoded field, never spliced into the URL
-          gh api -X GET "$r/activity" -f activity_type=push -f "ref=refs/heads/$HEAD_REF" -F per_page=100 > "$RUNNER_TEMP/activity.json"
+          # the whole repository's activity, every page and every type: a push of
+          # the head on any branch counts (shell: bash runs with pipefail)
+          gh api -X GET --paginate "$r/activity" -F per_page=100 --jq '.[]' | jq -s . > "$RUNNER_TEMP/activity.json"
       - name: the token cannot write
         env:
           GH_TOKEN: ${{ github.token }}

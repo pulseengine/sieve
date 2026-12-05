@@ -1,8 +1,8 @@
 //! `sieve review-gate` (REQ-040): may this pull request merge? A pure
 //! evaluator over JSON the workflow fetched: the review verdict
 //! (sieve.review.v1), the pull request (REST pulls/N), its reviews (REST
-//! pulls/N/reviews, chronological), the repository's push activity (REST
-//! activity?activity_type=push) and, optionally, the rulesets.
+//! pulls/N/reviews, chronological), the repository's activity
+//! (REST activity, every page and type) and, optionally, the rulesets.
 //!
 //! merge-on-green passes. owner-review passes only when the owner's latest
 //! deciding review is APPROVED on the head commit, the author is not the
@@ -76,20 +76,33 @@ pub fn decide(i: &Inputs) -> Decision {
                 "authored by the owner's account ({author}); agents open pull requests as an App"
             ));
         }
-        // 2. who pushed the head (the activity API lists newest first)
-        let pusher = i
+        // 2. who pushed the head: every push, force push or branch creation
+        // whose result is the head (a branch created at its head records
+        // only branch_creation). Any one of them by the owner blocks.
+        let pushers: Vec<&str> = i
             .activity
             .as_array()
             .into_iter()
             .flatten()
-            .find(|a| a["after"].as_str() == Some(head.as_str()))
-            .and_then(|a| a["actor"]["login"].as_str());
-        match pusher {
-            None => reasons.push(format!("no recorded push produced the head {head}")),
-            Some(p) if same_login(p, i.owner) => reasons.push(format!(
+            .filter(|a| a["after"].as_str() == Some(head.as_str()))
+            .filter(|a| {
+                matches!(
+                    a["activity_type"].as_str(),
+                    Some("push" | "force_push" | "branch_creation")
+                )
+            })
+            .map(|a| a["actor"]["login"].as_str().unwrap_or(""))
+            .collect();
+        if pushers.is_empty() {
+            reasons.push(format!("no recorded push produced the head {head}"));
+        } else if pushers.iter().any(|p| p.is_empty()) {
+            reasons.push(format!("a push of the head {head} has no actor"));
+        } else if let Some(p) = pushers.iter().find(|p| same_login(p, i.owner)) {
+            reasons.push(format!(
                 "the head was pushed by the owner's account ({p}), who cannot approve their own push"
-            )),
-            Some(p) => notes.push(format!("head pushed by {p}")),
+            ));
+        } else {
+            notes.push(format!("head pushed by {}", pushers.join(", ")));
         }
         // 3. the owner's latest deciding review; COMMENTED does not decide
         let Some(list) = i.reviews.as_array() else {
