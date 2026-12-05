@@ -42,10 +42,12 @@ fn every_job_uses_the_fork_guard() {
 }
 
 /// review-gate.yml is the one pull_request_target workflow (REQ-040): it runs
-/// from the base branch's definition so a pull request cannot edit its own
+/// from the default branch's definition so a pull request cannot edit its own
 /// gate. REQ-016 holds by construction: every runner is a hosted image, the
-/// only checkout is the base commit, the token is read-only and no secret is
-/// used, so no pull request code runs with any privilege. Returns the number
+/// only checkout is main's tip, the token is read-only and no secret is used,
+/// so no pull request code runs with any privilege. The checks are exact
+/// matches where they can be (triggers, branches, permissions, steps), so a
+/// new step or a new grant fails here rather than slipping past a pattern. Returns the number
 /// of runs-on lines checked.
 fn review_gate_runners(text: &str) -> usize {
     let hosted = regex::Regex::new(r"^(ubuntu|macos)-[A-Za-z0-9.-]+$").unwrap();
@@ -59,14 +61,14 @@ fn review_gate_runners(text: &str) -> usize {
         "review-gate.yml names self-hosted"
     );
     assert!(
-        !code.iter().any(|l| l.contains("secrets.")),
+        !code.iter().any(|l| l.contains("secrets")),
         "review-gate.yml uses a secret"
     );
     for l in &code {
         if let Some(r) = l.strip_prefix("ref: ") {
             assert_eq!(
-                r, "${{ github.event.pull_request.base.sha }}",
-                "review-gate.yml checks out something other than the base commit"
+                r, "${{ github.sha }}",
+                "review-gate.yml checks out something other than main's tip"
             );
         }
         if let Some(perm) = l.strip_suffix(": write") {
@@ -74,9 +76,126 @@ fn review_gate_runners(text: &str) -> usize {
         }
         assert!(!l.contains("write-all"), "review-gate.yml grants write-all");
     }
+    // Exactly one permissions block, top level, exactly these two read grants.
+    let perms: Vec<&str> = text
+        .lines()
+        .skip_while(|l| *l != "permissions:")
+        .skip(1)
+        .take_while(|l| l.starts_with("  "))
+        .collect();
+    assert_eq!(
+        perms,
+        ["  contents: read", "  pull-requests: read"],
+        "review-gate.yml permissions must be exactly contents and pull-requests read"
+    );
+    assert_eq!(
+        code.iter().filter(|l| l.starts_with("permissions")).count(),
+        1,
+        "review-gate.yml: a second permissions key"
+    );
+    // Pull requests into main only (base.sha is then on main).
+    let branches: Vec<&str> = code
+        .iter()
+        .filter_map(|l| l.strip_prefix("branches: "))
+        .collect();
+    assert_eq!(
+        branches,
+        ["[main]"],
+        "review-gate.yml must run only for main"
+    );
+    // The steps, exactly: a new step must be reviewed here.
+    let steps: Vec<&str> = code
+        .iter()
+        .filter_map(|l| l.strip_prefix("- name: ").or(l.strip_prefix("- uses: ")))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+            "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15",
+            "build sieve from main",
+            "fetch the pull request head as data",
+            "review verdict",
+            "pull request data",
+            "the token cannot write",
+            "gate",
+        ],
+        "review-gate.yml steps changed: review them against the security constraints in the header"
+    );
+    // Only pull_request_target, so the default branch's definition runs.
+    assert_eq!(
+        triggers(text),
+        ["pull_request_target"],
+        "review-gate.yml may trigger only on pull_request_target"
+    );
+    // No pull request code runs, no cache is written, nothing reaches the
+    // runner's environment or path files.
+    for bad in [
+        "allow-unsafe-pr-checkout",
+        "git checkout",
+        "git switch",
+        "git worktree",
+        "--work-tree",
+        "read-tree",
+        "git archive",
+        "git restore",
+        "cargo install",
+        "cargo run",
+        "--manifest-path",
+        "actions/cache",
+        "rust-cache",
+        "cache:",
+        "cache-mode",
+        "GITHUB_ENV",
+        "GITHUB_OUTPUT",
+        "GITHUB_PATH",
+    ] {
+        assert!(
+            !code.iter().any(|l| l.contains(bad)),
+            "review-gate.yml contains `{bad}`"
+        );
+    }
+    // Event data reaches scripts only through env:, never as ${{ }} in run:.
+    let mut run_indent: Option<usize> = None;
+    for l in text.lines() {
+        let indent = l.len() - l.trim_start().len();
+        if let Some(i) = run_indent {
+            if l.trim().is_empty() || indent > i {
+                assert!(
+                    !l.contains("${{"),
+                    "review-gate.yml: ${{{{ }}}} in run: {l}"
+                );
+                continue;
+            }
+            run_indent = None;
+        }
+        let t = l.trim_start().trim_start_matches("- ");
+        if let Some(v) = t.strip_prefix("run:") {
+            assert!(
+                !v.contains("${{"),
+                "review-gate.yml: ${{{{ }}}} in run: {l}"
+            );
+            run_indent = Some(indent);
+        }
+    }
+    // The token lives only in step-level env:, never in the job's env:, so
+    // cargo build (third-party build scripts) never sees it.
+    let job_env: Vec<&str> = text
+        .lines()
+        .skip_while(|l| *l != "    env:")
+        .skip(1)
+        .take_while(|l| l.starts_with("      "))
+        .collect();
+    assert!(!job_env.is_empty(), "review-gate.yml: job env: not found");
     assert!(
-        code.contains(&"permissions:") && code.contains(&"contents: read"),
-        "review-gate.yml must set read-only permissions explicitly"
+        !job_env
+            .iter()
+            .any(|l| l.contains("GH_TOKEN") || l.contains("github.token")),
+        "review-gate.yml: the token is in the job's env:"
+    );
+    assert!(
+        code.iter().any(|l| l.contains("gh api -X PATCH")),
+        "review-gate.yml: the step proving the token cannot write is gone"
     );
     let checkouts = code
         .iter()
@@ -105,17 +224,8 @@ fn review_gate_runners(text: &str) -> usize {
 /// Returns the number of runs-on lines checked.
 fn release_runners(text: &str) -> usize {
     let hosted = regex::Regex::new(r"^(ubuntu|macos)-[A-Za-z0-9.-]+$").unwrap();
-    // The triggers are the two-space keys under the top-level `on:`.
-    let triggers: Vec<&str> = text
-        .lines()
-        .skip_while(|l| *l != "on:")
-        .skip(1)
-        .take_while(|l| l.is_empty() || l.starts_with(' ') || l.starts_with('#'))
-        .filter_map(|l| l.strip_prefix("  ")?.strip_suffix(':'))
-        .filter(|k| !k.starts_with([' ', '#']))
-        .collect();
     assert_eq!(
-        triggers,
+        triggers(text),
         ["push"],
         "release.yml may run only on a tag push (signing identity refs/tags/v*)"
     );
@@ -261,4 +371,15 @@ fn release_notes_heredoc_runs_no_command_substitution() {
         bare.is_empty(),
         "unescaped command substitution in the notes heredoc: {bare:?}"
     );
+}
+
+/// The triggers: the two-space keys under the top-level `on:`.
+fn triggers(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|l| *l != "on:")
+        .skip(1)
+        .take_while(|l| l.is_empty() || l.starts_with(' ') || l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("  ")?.strip_suffix(':'))
+        .filter(|k| !k.starts_with([' ', '#']))
+        .collect()
 }

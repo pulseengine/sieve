@@ -2,26 +2,29 @@ name: review-gate
 
 # ADVISORY (REQ-040), not a required check. It posts as GitHub Actions, so a
 # pull request that adds its own workflow with a job of the same name could
-# spoof it; it becomes enforceable only when a dedicated App posts it from a
-# main-only environment and the ruleset binds the context to that App.
+# spoof it. It becomes enforceable only when a dedicated App posts it and the
+# ruleset binds the context to that App.
 #
-# Runs from the BASE branch's definition (pull_request_target) on a hosted
-# runner (never self-hosted, SSC-001). It builds sieve from the base commit
-# and reads the pull request's head only as git objects and API data: no
-# pull request code is checked out or executed.
+# Its only trigger is pull_request_target on branches [main], so it runs the
+# default branch's definition. Hosted runner only (never self-hosted,
+# SSC-001). It builds sieve from main's tip (github.sha) and reads the pull
+# request's head only as git objects and API data: no pull request code is
+# checked out or executed. The read-only token is given only to the steps
+# that call the API (never to cargo), and a step proves on every run that it
+# cannot write. A review does not start a run: re-run this check after the
+# owner reviews.
 
 on:
   pull_request_target:
+    branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-  pull_request_review:
-    types: [submitted, dismissed]
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: review-gate-${{ github.event.pull_request.number }}
+  group: review-gate-${{ github.event_name }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -34,17 +37,16 @@ jobs:
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       HEAD_REF: ${{ github.event.pull_request.head.ref }}
       OWNER_LOGIN: ${{ vars.REVIEW_GATE_OWNER }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
           toolchain: 1.100.0
-      - name: build sieve from the base commit
+      - name: build sieve from main
         run: cargo build --locked --release
       - name: fetch the pull request head as data
         run: git fetch --no-tags origin "+refs/pull/$PR/head:refs/remotes/pr/head"
@@ -53,12 +55,23 @@ jobs:
           target/release/sieve review --base "$BASE_SHA" --head "$HEAD_SHA" --format json > "$RUNNER_TEMP/verdict.json"
           cat "$RUNNER_TEMP/verdict.json"
       - name: pull request data
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           r="repos/$GITHUB_REPOSITORY"
           gh api "$r/pulls/$PR" > "$RUNNER_TEMP/pr.json"
           gh api --paginate "$r/pulls/$PR/reviews" --jq '.[]' | jq -s . > "$RUNNER_TEMP/reviews.json"
           # the branch name is untrusted: passed as an encoded field, never spliced into the URL
           gh api -X GET "$r/activity" -f activity_type=push -f "ref=refs/heads/$HEAD_REF" -F per_page=100 > "$RUNNER_TEMP/activity.json"
+      - name: the token cannot write
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # a no-op write (the pull request is open): it must be refused
+          if out=$(gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -f state=open 2>&1); then
+            echo "the token could write: blocked"; exit 1
+          fi
+          grep -qE "HTTP 403|not accessible" <<<"$out" || { echo "unexpected: $out"; exit 1; }
       - name: gate
         run: |
           test -n "$OWNER_LOGIN" || { echo "REVIEW_GATE_OWNER is not set: blocked"; exit 1; }

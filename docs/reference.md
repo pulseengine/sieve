@@ -348,9 +348,17 @@ another commit, or missing data, blocks. Exit 0 pass, 1 blocked, 2 usage,
   enforceable once a dedicated App posts the check from a main-only
   environment and the ruleset binds the context to that App, and only after
   no agent host can act as the owner's account.
-- **Safe by construction.** It runs from the base branch's definition on a
-  hosted runner, builds sieve from the base commit, and reads the pull
-  request only as git objects and API data.
+- **Safe by construction.** Its only trigger is `pull_request_target` on
+  `branches: [main]`, so it runs the default branch's definition. It runs on
+  a hosted runner, builds sieve from main's tip (`github.sha`), and reads
+  the pull request only as git objects and API data. The read-only token
+  reaches only the steps that call the API, and a step checks on every run
+  that the token cannot write. `tests/workflows.rs` fails on any other trigger, branch,
+  permission or step, a head checkout, a cache, a write to the runner's env
+  or path files, or `${{ }}` inside a script.
+- **After a review.** A review does not start a run; re-run the check
+  (`gh run rerun <id>`) to pick up the owner's approval. A re-run replays the
+  original run's definition and sieve build.
 - **Owner login.** It comes from the repository variable `REVIEW_GATE_OWNER`;
   unset, the gate blocks.
 
