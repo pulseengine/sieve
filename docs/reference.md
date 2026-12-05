@@ -336,9 +336,9 @@ sieve review-gate --verdict review.json --pr pr.json --reviews reviews.json \
 merge-on-green passes. owner-review passes only when the owner's latest
 deciding review (APPROVED, CHANGES_REQUESTED or DISMISSED; a comment does not
 decide) is APPROVED on the head commit, the author is not the owner's
-account, and the push that produced the head (repository activity API) was
-not the owner's. Approvals by anyone else, the agents' App included, are
-never counted. With `--rulesets`, any bypass actor blocks. A verdict for
+account, and no push that produced the head (a push, force push or branch
+creation in the repository's activity, on any branch) was the owner's. Approvals
+by anyone else, the agents' App included, are never counted. With `--rulesets`, any bypass actor blocks. A verdict for
 another commit, or missing data, blocks. Exit 0 pass, 1 blocked, 2 usage,
 3 refused.
 

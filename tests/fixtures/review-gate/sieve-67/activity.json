@@ -1,0 +1,26 @@
+[
+  {
+    "id": 53258766157,
+    "before": "cadafecf0c17f47c9e80e2453670baef862cf08b",
+    "after": "0000000000000000000000000000000000000000",
+    "ref": "refs/heads/ctl/gsc5-x$(id)",
+    "timestamp": "2026-12-05T07:59:12Z",
+    "activity_type": "branch_deletion",
+    "actor": {
+      "login": "pulseengine-agents[bot]",
+      "type": "Bot"
+    }
+  },
+  {
+    "id": 53253813102,
+    "before": "0000000000000000000000000000000000000000",
+    "after": "cadafecf0c17f47c9e80e2453670baef862cf08b",
+    "ref": "refs/heads/ctl/gsc5-x$(id)",
+    "timestamp": "2026-12-05T06:52:30Z",
+    "activity_type": "branch_creation",
+    "actor": {
+      "login": "pulseengine-agents[bot]",
+      "type": "Bot"
+    }
+  }
+]

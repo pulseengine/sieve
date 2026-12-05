@@ -122,6 +122,18 @@ fn review_gate_runners(text: &str) -> usize {
         ],
         "review-gate.yml steps changed: review them against the security constraints in the header"
     );
+    // Every step runs as `bash -eo pipefail`: a failed page in a piped fetch
+    // must fail the step, not leave partial data.
+    assert!(
+        text.contains("    defaults:\n      run:\n        shell: bash\n"),
+        "review-gate.yml: the job must default to shell: bash (pipefail)"
+    );
+    assert!(
+        !code
+            .iter()
+            .any(|l| l.starts_with("shell:") && *l != "shell: bash"),
+        "review-gate.yml: a step overrides shell: bash"
+    );
     // Only pull_request_target, so the default branch's definition runs.
     assert_eq!(
         triggers(text),

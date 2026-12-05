@@ -32,7 +32,10 @@ fn pr(author: &str) -> Value {
 }
 
 fn push(actor: &str) -> Value {
-    json!([{"after": HEAD, "actor": {"login": actor}}, {"after": OLD, "actor": {"login": APP}}])
+    json!([
+        {"activity_type": "push", "after": HEAD, "actor": {"login": actor}},
+        {"activity_type": "push", "after": OLD, "actor": {"login": APP}}
+    ])
 }
 
 fn review(who: &str, state: &str, at: &str) -> Value {
@@ -194,8 +197,38 @@ fn the_owner_cannot_approve_their_own_change() {
     blocks("owner-pushed", &c, "pushed by the owner");
 
     let mut c = base();
-    c.activity = json!([{"after": OLD, "actor": {"login": APP}}]);
+    c.activity = json!([{"activity_type": "push", "after": OLD, "actor": {"login": APP}}]);
     blocks("no-push-record", &c, "no recorded push");
+
+    // any push of the head by the owner blocks, not only the newest push
+    let mut c = base();
+    c.activity = json!([
+        {"activity_type": "force_push", "after": HEAD, "actor": {"login": APP}},
+        {"activity_type": "push", "after": HEAD, "actor": {"login": OWNER}}
+    ]);
+    blocks("owner-push-not-newest", &c, "pushed by the owner");
+
+    // a branch the owner created at the head counts as the owner's push
+    let mut c = base();
+    c.activity =
+        json!([{"activity_type": "branch_creation", "after": HEAD, "actor": {"login": OWNER}}]);
+    blocks("owner-branch-creation", &c, "pushed by the owner");
+
+    // the owner's push of the head on another branch counts too
+    let mut c = base();
+    c.activity = json!([
+        {"activity_type": "branch_creation", "ref": "refs/heads/b", "after": HEAD, "actor": {"login": APP}},
+        {"activity_type": "push", "ref": "refs/heads/a", "after": HEAD, "actor": {"login": OWNER}}
+    ]);
+    blocks("owner-push-other-branch", &c, "pushed by the owner");
+
+    // other activity types never count as the push of the head
+    let mut c = base();
+    c.activity = json!([
+        {"activity_type": "pr_merge", "after": HEAD, "actor": {"login": APP}},
+        {"after": HEAD, "actor": {"login": APP}}
+    ]);
+    blocks("not-a-push", &c, "no recorded push");
 }
 
 // rivet: verifies REQ-040
@@ -271,4 +304,31 @@ fn unreadable_input_is_refused_and_usage_is_checked() {
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(2), "no --owner is a usage error");
+}
+
+// rivet: verifies REQ-040
+#[test]
+fn sieve_67_branch_created_at_its_head() {
+    // Recorded API data: the App created the branch already at its head, so
+    // the activity holds only branch_creation (and the later deletion), no
+    // push. That is the App's push of the head.
+    let head = "cadafecf0c17f47c9e80e2453670baef862cf08b";
+    let activity: Value = serde_json::from_str(
+        &fs::read_to_string(format!(
+            "{}/tests/fixtures/review-gate/sieve-67/activity.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut c = Case {
+        verdict: verdict("owner-review", head),
+        pr: json!({"user": {"login": APP}, "head": {"sha": head, "ref": "x"}}),
+        reviews: json!([]),
+        activity,
+        rulesets: None,
+    };
+    blocks("sieve-67-unreviewed", &c, "no deciding review by the owner");
+    c.reviews = json!([review(OWNER, "APPROVED", head)]);
+    passes("sieve-67-approved", &c);
 }
