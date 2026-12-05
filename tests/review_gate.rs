@@ -166,6 +166,12 @@ fn every_missing_approval_blocks() {
     c.reviews = json!([review(OWNER, "DISMISSED", HEAD)]);
     blocks("dismissed", &c, "DISMISSED");
 
+    // a comment never decides, whatever its body says
+    let mut c = base();
+    c.reviews = json!([{"user": {"login": OWNER}, "state": "COMMENTED",
+        "commit_id": HEAD, "body": "APPROVED"}]);
+    blocks("owner-comment-only", &c, "no deciding review by the owner");
+
     // approvals are never counted: the App, other accounts, any number of them
     let mut c = base();
     c.reviews = json!([
