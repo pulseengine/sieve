@@ -72,9 +72,9 @@ pub fn decide(i: &Inputs) -> Decision {
         if author.is_empty() {
             reasons.push("the pull request has no author".into());
         } else if same_login(author, i.owner) {
-            reasons.push(format!(
-                "authored by the owner's account ({author}); agents open pull requests as an App"
-            ));
+            reasons.push(
+                "authored by the owner's account; agents open pull requests as an App".into(),
+            );
         }
         // 2. who pushed the head: every push, force push or branch creation
         // whose result is the head (a branch created at its head records
@@ -97,10 +97,11 @@ pub fn decide(i: &Inputs) -> Decision {
             reasons.push(format!("no recorded push produced the head {head}"));
         } else if pushers.iter().any(|p| p.is_empty()) {
             reasons.push(format!("a push of the head {head} has no actor"));
-        } else if let Some(p) = pushers.iter().find(|p| same_login(p, i.owner)) {
-            reasons.push(format!(
-                "the head was pushed by the owner's account ({p}), who cannot approve their own push"
-            ));
+        } else if pushers.iter().any(|p| same_login(p, i.owner)) {
+            reasons.push(
+                "the head was pushed by the owner's account, who cannot approve their own push"
+                    .into(),
+            );
         } else {
             notes.push(format!("head pushed by {}", pushers.join(", ")));
         }
@@ -123,7 +124,7 @@ pub fn decide(i: &Inputs) -> Decision {
                 )
         });
         match last {
-            None => reasons.push(format!("no deciding review by the owner ({})", i.owner)),
+            None => reasons.push("no deciding review by the owner".into()),
             Some(r) if r["state"] != "APPROVED" => reasons.push(format!(
                 "the owner's latest deciding review is {}",
                 r["state"].as_str().unwrap_or("?")

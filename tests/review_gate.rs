@@ -332,3 +332,21 @@ fn sieve_67_branch_created_at_its_head() {
     c.reviews = json!([review(OWNER, "APPROVED", head)]);
     passes("sieve-67-approved", &c);
 }
+
+// rivet: verifies REQ-040
+#[test]
+fn the_owner_login_is_not_printed() {
+    // run logs are public: the reasons name the owner's role, never the login
+    let mut cases = vec![base()];
+    cases[0].reviews = json!([]);
+    let mut c = base();
+    c.pr = pr(OWNER);
+    c.activity = push(OWNER);
+    cases.push(c);
+    for (n, c) in cases.iter().enumerate() {
+        let (code, v) = run(&format!("no-login-{n}"), c);
+        assert_eq!(code, Some(1), "{v}");
+        let text = v.to_string().to_lowercase();
+        assert!(!text.contains(OWNER), "the owner's login printed: {v}");
+    }
+}
