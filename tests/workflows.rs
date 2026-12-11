@@ -6,7 +6,16 @@ use std::path::Path;
 
 const GUARD: &str = "runs-on: ${{ (github.event_name != 'pull_request' || \
 github.event.pull_request.head.repo.full_name == github.repository) && \
-fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"light\"]') || 'ubuntu-latest' }}";
+fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"light\"]') || '";
+
+/// The guard, ending in a hosted fallback: `ubuntu-latest` or a pinned
+/// `ubuntu-NN.NN` (temper's managed workflows pin the image).
+fn guarded(line: &str) -> bool {
+    let fallback = regex::Regex::new(r"^ubuntu-(latest|[0-9]{2}\.[0-9]{2})$").unwrap();
+    line.strip_prefix(GUARD)
+        .and_then(|r| r.strip_suffix("' }}"))
+        .is_some_and(|f| fallback.is_match(f))
+}
 
 // rivet: verifies REQ-016
 // rivet: verifies FEAT-003
@@ -35,7 +44,12 @@ fn every_job_uses_the_fork_guard() {
             .filter(|l| l.trim_start().starts_with("runs-on:"))
         {
             jobs += 1;
-            assert_eq!(line.trim(), GUARD, "{}: unguarded runs-on", p.display());
+            assert!(
+                guarded(line.trim()),
+                "{}: unguarded runs-on: {}",
+                p.display(),
+                line.trim()
+            );
         }
     }
     assert!(jobs > 0, "no jobs found: nothing was compared");
