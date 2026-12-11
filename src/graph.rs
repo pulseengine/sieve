@@ -606,6 +606,9 @@ fn scan_rs(
 
     for re in [&r.path_attr, &r.cfg_attr_path] {
         for m in re.captures_iter(src) {
+            if lexed.in_literal(m.get(0).unwrap().start()) {
+                continue; // text inside a string literal is not an attribute
+            }
             let lit = unescape(&m[1]);
             if let Some(rel) = norm(fdir, &lit) {
                 if rel.ends_with(".rs") && repo.is_file(&rel) {
@@ -618,6 +621,9 @@ fn scan_rs(
         }
     }
     for m in r.include.captures_iter(src) {
+        if lexed.in_literal(m.get(0).unwrap().start()) {
+            continue; // text inside a string literal is not a macro call
+        }
         let target = if let Some(l) = m.get(2) {
             norm(fdir, &unescape(l.as_str()))
         } else if let Some(l) = m.get(3) {
@@ -644,6 +650,9 @@ fn scan_rs(
         }
     }
     for m in r.include_dir.captures_iter(src) {
+        if lexed.in_literal(m.get(0).unwrap().start()) {
+            continue;
+        }
         let arg = m[1].trim();
         let lit = r.literal.captures(arg).map(|c| unescape(&c[1]));
         match lit {
@@ -1550,6 +1559,33 @@ mod tests {
         let mut cg = ClassGraph::default();
         scan_rs(&repo, "c/src/lib.rs", "c", true, &mut cg);
         assert_eq!(cg.unresolved.len(), 1, "{:?}", cg.unresolved);
+    }
+
+    // sieve#71: gale's xtask scans for include macros by name
+    // rivet: verifies REQ-026
+    #[test]
+    fn a_macro_name_inside_a_string_literal_is_not_a_call() {
+        let repo = tree(
+            "inliteral",
+            &[(
+                "c/src/lib.rs",
+                concat!(
+                    "for mac in [\"include!(\", \"include_str!(\", \"include_bytes!(\"] {}\n",
+                    "let t = \"include!(\\\"../gen.rs\\\");\";\n",
+                    "let r = r#\"include_dir!(x) #[path = \"y.rs\"]\"#;\n",
+                    "include!(concat!(\"a\", \"b\"));\n",
+                ),
+            )],
+        );
+        let mut cg = ClassGraph::default();
+        scan_rs(&repo, "c/src/lib.rs", "c", true, &mut cg);
+        // only the real, non-literal include! call fails closed
+        assert_eq!(cg.unresolved.len(), 1, "{:?}", cg.unresolved);
+        assert!(
+            format!("{:?}", cg.unresolved).contains("concat!(\\\"a\\\""),
+            "{:?}",
+            cg.unresolved
+        );
     }
 
     #[cfg(unix)]

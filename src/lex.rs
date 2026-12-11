@@ -7,6 +7,15 @@ pub struct Lexed {
     pub code: String,
     /// The raw contents of every string literal (escapes not processed).
     pub literals: Vec<String>,
+    /// The byte range of each string literal's contents within `code`.
+    pub spans: Vec<(usize, usize)>,
+}
+
+impl Lexed {
+    /// Whether byte offset `pos` of `code` lies inside a string literal.
+    pub fn in_literal(&self, pos: usize) -> bool {
+        self.spans.iter().any(|&(s, e)| s <= pos && pos < e)
+    }
 }
 
 pub fn lex(src: &str) -> Lexed {
@@ -14,6 +23,7 @@ pub fn lex(src: &str) -> Lexed {
     let n = b.len();
     let mut out = String::with_capacity(n);
     let mut lits = Vec::new();
+    let mut spans = Vec::new();
     let mut i = 0;
     while i < n {
         let c = b[i];
@@ -46,6 +56,8 @@ pub fn lex(src: &str) -> Lexed {
                 None => n,
             };
             let lit_end = end.saturating_sub(close.len()).max(body);
+            let at = out.len() + (body - i);
+            spans.push((at, at + (lit_end.min(n) - body)));
             lits.push(src[body..lit_end.min(n)].to_string());
             out.push_str(&src[i..end]);
             i = end;
@@ -55,6 +67,7 @@ pub fn lex(src: &str) -> Lexed {
                 j += if b[j] == b'\\' { 2 } else { 1 };
             }
             let j = j.min(n);
+            spans.push((out.len() + 1, out.len() + 1 + (j - (i + 1))));
             lits.push(src[i + 1..j].to_string());
             out.push_str(&src[i..(j + 1).min(n)]);
             i = j + 1;
@@ -76,6 +89,7 @@ pub fn lex(src: &str) -> Lexed {
     Lexed {
         code: out,
         literals: lits,
+        spans,
     }
 }
 
