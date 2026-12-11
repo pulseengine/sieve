@@ -827,7 +827,7 @@ fn run_problem(run: &str, cfg_path: &str) -> Option<String> {
         && event_ok
         && config_ok
         && format.as_deref() == Some("github-output")
-        && record.as_deref().map_or(true, record_path_ok)
+        && record.as_deref().is_none_or(record_path_ok)
     {
         None
     } else {
