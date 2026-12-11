@@ -126,17 +126,33 @@ fn raw_open(b: &[u8], i: usize) -> Option<usize> {
     (j < b.len() && b[j] == b'"').then(|| j - i - 1)
 }
 
-/// A char literal `'x'` or `'\x'` at i: its byte length. A char form not
-/// recognised here (wider or longer escapes) holds no `"`, so it never opens a
-/// string; `'"'` and `'\"'` are both recognised.
+/// A char literal at i: `'x'` (one UTF-8 character of any width), `'\n'`,
+/// `'\x7f'` or `'\u{..}'`. Its byte length; None for a lifetime or label.
+/// Every form must be recognised: an unrecognised char leaves its closing
+/// quote free to pair with the next one (`['é','"']`), and the `"` it then
+/// exposes opens a string that is not there.
 fn char_lit(b: &[u8], i: usize) -> Option<usize> {
-    if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 1] != b'\'' && b[i + 2] == b'\'' {
-        return Some(3);
+    let close = |j: usize| (j < b.len() && b[j] == b'\'').then_some(j + 1 - i);
+    match *b.get(i + 1)? {
+        b'\'' | b'\n' => None,
+        b'\\' => match *b.get(i + 2)? {
+            b'x' => close(i + 5),
+            b'u' if b.get(i + 3) == Some(&b'{') => {
+                let end = (i + 4..b.len().min(i + 12)).find(|&j| b[j] == b'}')?;
+                close(end + 1)
+            }
+            _ => close(i + 3),
+        },
+        c => {
+            let len = match c {
+                0x00..=0x7f => 1,
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                _ => 4,
+            };
+            close(i + 1 + len)
+        }
     }
-    if i + 3 < b.len() && b[i + 1] == b'\\' && b[i + 3] == b'\'' {
-        return Some(4);
-    }
-    None
 }
 
 /// Process the escapes that matter for paths in a literal's raw contents.
@@ -172,10 +188,15 @@ mod tests {
 
     #[test]
     fn prefixed_raw_strings_and_wide_chars_stay_in_step() {
-        let l = lex(r##"br"\" cr#"\"# '\u{22}' 'é' '\x22' "y""##);
+        let l = lex(r##"br"\" cr#"\"# '\u{22}' 'é' '\x22' ['é','"'] "y" '"'"##);
         assert_eq!(l.literals, vec!["\\", "\\", "y"]);
         assert!(l.clean);
         assert!(!lex("let s = \"no end").clean);
+        // each char form closes at its own quote, never pairing with the next
+        for c in [r"'\x41'", r"'\u{1F600}'", "'é'", "'€'", "'😀'", r"'\n'"] {
+            let l = lex(&format!(r#"[{c},'"'] "y" '"'"#));
+            assert_eq!(l.literals, vec!["y"], "{c}");
+        }
     }
 
     #[test]

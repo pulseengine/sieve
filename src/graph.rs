@@ -1580,6 +1580,11 @@ mod tests {
                 "let e = 'é'; let s = \"x\"; include!(concat!(\"a\", \"b\"));\n",
             ),
             (
+                // the quote closing an unrecognised char must not pair with the next
+                "char-pairing",
+                "let a = ['é','\"']; include!(concat!(a, b)); let z = '\"';\n",
+            ),
+            (
                 "unterminated",
                 "let s = \"no end; include!(concat!(a, b));\n",
             ),
