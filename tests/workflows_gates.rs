@@ -898,6 +898,8 @@ fn missing_inputs_are_refused_and_bad_usage_is_exit_2() {
     assert!(found(&o).contains(&("a".to_string(), "unparseable".to_string())));
 }
 
+const KILN_OS: &str = "    strategy:\n      matrix:\n        os: ${{ github.event_name == 'pull_request' && fromJSON('[\"ubuntu-latest\"]') || fromJSON('[\"ubuntu-latest\",\"macos-latest\",\"windows-latest\"]') }}\n";
+
 // rivet: verifies REQ-014
 #[test]
 fn matrix_names_and_unconditional_ifs_are_accepted() {
@@ -923,6 +925,16 @@ fn matrix_names_and_unconditional_ifs_are_accepted() {
                 ..W::base()
             },
             "The Gate (linux, stable)\nThe Gate (linux, beta)\nThe Gate (macos, stable)\nThe Gate (macos, beta)\n",
+        ),
+        (
+            // sieve#74: kiln's audit job, one leg on pull requests, three elsewhere
+            "matrix-conditional-fromjson",
+            W {
+                gate_name: "The Gate (${{ matrix.os }})".into(),
+                gate_extra: KILN_OS.into(),
+                ..W::base()
+            },
+            "The Gate (ubuntu-latest)\n",
         ),
         (
             "if-always",
@@ -972,6 +984,30 @@ fn matrix_names_do_not_invent_contexts() {
                 ..W::base()
             },
             "The Gate (macos, beta)\n",
+            "a",
+            "unmapped",
+        ),
+        (
+            // sieve#74: a leg only one branch runs is not produced on every event
+            "matrix-conditional-one-branch",
+            W {
+                gate_name: "The Gate (${{ matrix.os }})".into(),
+                gate_extra: KILN_OS.into(),
+                ..W::base()
+            },
+            "The Gate (macos-latest)\n",
+            "a",
+            "unmapped",
+        ),
+        (
+            // a top-level || in the condition changes what the expression yields
+            "matrix-conditional-or",
+            W {
+                gate_name: "The Gate (${{ matrix.os }})".into(),
+                gate_extra: KILN_OS.replace("github.event_name", "inputs.x || github.event_name"),
+                ..W::base()
+            },
+            "The Gate (ubuntu-latest)\n",
             "a",
             "unmapped",
         ),

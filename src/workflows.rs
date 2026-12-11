@@ -281,6 +281,35 @@ fn job_name(job: &Yaml, jid: &str) -> String {
     }
 }
 
+/// sieve#74: an axis written `${{ <cond> && fromJSON('[..]') || fromJSON('[..]') }}`
+/// with two literal lists of strings. Only the values in both lists are
+/// returned: those rows run whichever way the condition goes, so a required
+/// context named from them is produced on every event. Any other expression,
+/// a non-string element or an empty intersection gives None (fails closed).
+fn conditional_axis(s: &str) -> Option<Vec<Yaml>> {
+    let re = Regex::new(
+        r"^\$\{\{\s*(.+?)\s*&&\s*fromJSON\('(\[[^']*\])'\)\s*\|\|\s*fromJSON\('(\[[^']*\])'\)\s*\}\}$",
+    )
+    .unwrap();
+    let c = re.captures(s.trim())?;
+    if c[1].contains("||") || c[1].contains("fromJSON") {
+        return None; // a top-level || changes what the expression yields
+    }
+    let list = |j: &str| -> Option<Vec<String>> {
+        let v: Vec<serde_json::Value> = serde_json::from_str(j).ok()?;
+        v.into_iter()
+            .map(|x| x.as_str().map(String::from))
+            .collect()
+    };
+    let (a, b) = (list(&c[2])?, list(&c[3])?);
+    let both: Vec<Yaml> = a
+        .into_iter()
+        .filter(|x| b.contains(x))
+        .map(Yaml::String)
+        .collect();
+    (!both.is_empty()).then_some(both)
+}
+
 /// sieve#30: the check names a job produces. A `name:` with
 /// `${{ matrix.<key> }}` expands once per matrix row, rows built as GitHub
 /// does: the cartesian product of the list-valued keys, each `include` entry
@@ -309,8 +338,17 @@ fn matrix_names(job: &Yaml, jid: &str) -> Vec<String> {
         if k == "include" || k == "exclude" {
             continue;
         }
-        let Yaml::Sequence(vals) = v else {
-            return vec![name]; // computed from an expression
+        let computed;
+        let vals = match v {
+            Yaml::Sequence(vals) => vals,
+            Yaml::String(s) => match conditional_axis(s) {
+                Some(x) => {
+                    computed = x;
+                    &computed
+                }
+                None => return vec![name], // computed from an expression
+            },
+            _ => return vec![name],
         };
         originals.insert(k.clone());
         let mut next = Vec::new();
@@ -1233,7 +1271,10 @@ fn job_skip_state(cfg: &Config, wf: &Wf, jid: &str, required_jids: &BTreeSet<Str
             Yaml::Mapping(h) => {
                 get(m, "exclude").is_some_and(truthy)
                     || h.iter().any(|(k, v)| {
-                        !key_is(k, "include") && !matches!(v, Yaml::Sequence(a) if !a.is_empty())
+                        !key_is(k, "include")
+                            && !matches!(v, Yaml::Sequence(a) if !a.is_empty())
+                            // sieve#74: both literal lists share a value, so neither is empty
+                            && !matches!(v, Yaml::String(s) if conditional_axis(s).is_some())
                     })
                     || (h.len() == 1 && get(m, "include").is_some_and(|i| !truthy(i)))
             }
