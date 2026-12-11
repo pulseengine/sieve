@@ -411,7 +411,7 @@ fn parse(script: &str, depth: usize) -> Option<Vec<Cmd>> {
                     }
                     let dup = j > i + 1
                         && c.get(j)
-                            .map_or(true, |x| x.is_whitespace() || ";&|)".contains(*x));
+                            .is_none_or(|x| x.is_whitespace() || ";&|)".contains(*x));
                     if dup {
                         i = j;
                         continue;

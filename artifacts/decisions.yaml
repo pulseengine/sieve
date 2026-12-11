@@ -235,3 +235,29 @@ artifacts:
         what the per-PR cost is; not done in this run.
     links:
       - {type: satisfies, target: REQ-022}
+
+  - id: DD-010
+    type: design-decision
+    title: sieve.toml moves to sieve.yaml (YAML 1.2, rivet-yaml) at the next config change, with one release reading both
+    status: approved
+    description: >
+      The configuration file format for sieve moves from TOML to YAML 1.2 at
+      the next configuration change, with a one-release overlap.
+    fields:
+      decision: >
+        No sweep now. The next sieve change that touches the configuration
+        schema moves the file to sieve.yaml, parsed with rivet-yaml (YAML 1.2,
+        the pinned git rev sieve already uses for check-workflows; it is not
+        on crates.io). For one release sieve reads both sieve.yaml and
+        sieve.toml; when both exist, sieve.yaml wins and sieve prints a note
+        naming the ignored sieve.toml. The release after drops sieve.toml.
+        Any new sieve configuration file is YAML from the start. Files whose
+        format another tool fixes (Cargo.toml, deny.toml) stay TOML.
+      rationale: >
+        Owner decision config-yaml (2026-12-11): fleet configuration files
+        move to YAML 1.2 gradually, through one parser. The file is a
+        published contract for the repositories that carry one (gale, relay,
+        warte on 2026-12-11), so they are told before the tag that ships it,
+        through the seam block sieve/config-format (sieve#72).
+    links:
+      - {type: satisfies, target: REQ-025}
