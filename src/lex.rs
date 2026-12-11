@@ -88,6 +88,14 @@ pub fn lex(src: &str) -> Lexed {
                 out.push_str(&src[i..i + len]);
                 i += len;
             } else {
+                // a lifetime or label (`'a`, `'_`) is not a literal; any other
+                // quote this lexer cannot classify puts it out of step
+                if !b
+                    .get(i + 1)
+                    .is_some_and(|&x| x == b'_' || x.is_ascii_alphabetic())
+                {
+                    clean = false;
+                }
                 out.push('\'');
                 i += 1;
             }
@@ -138,7 +146,11 @@ fn char_lit(b: &[u8], i: usize) -> Option<usize> {
         b'\\' => match *b.get(i + 2)? {
             b'x' => close(i + 5),
             b'u' if b.get(i + 3) == Some(&b'{') => {
-                let end = (i + 4..b.len().min(i + 12)).find(|&j| b[j] == b'}')?;
+                // underscores make the escape any length: scan to `}`, stopping
+                // at a quote or a line end
+                let end = (i + 4..b.len())
+                    .take_while(|&j| b[j] != b'\'' && b[j] != b'\n')
+                    .find(|&j| b[j] == b'}')?;
                 close(end + 1)
             }
             _ => close(i + 3),
@@ -192,8 +204,19 @@ mod tests {
         assert_eq!(l.literals, vec!["\\", "\\", "y"]);
         assert!(l.clean);
         assert!(!lex("let s = \"no end").clean);
+        // a quote that is neither a char nor a lifetime or label
+        assert!(!lex("let q = '\\u{22';").clean);
+        assert!(lex("fn f<'a>(x: &'a str) -> 'static { '_l: loop {} }").clean);
         // each char form closes at its own quote, never pairing with the next
-        for c in [r"'\x41'", r"'\u{1F600}'", "'é'", "'€'", "'😀'", r"'\n'"] {
+        for c in [
+            r"'\x41'",
+            r"'\u{1F600}'",
+            r"'\u{0_0_0_0_0_0_2_2}'",
+            "'é'",
+            "'€'",
+            "'😀'",
+            r"'\n'",
+        ] {
             let l = lex(&format!(r#"[{c},'"'] "y" '"'"#));
             assert_eq!(l.literals, vec!["y"], "{c}");
         }
