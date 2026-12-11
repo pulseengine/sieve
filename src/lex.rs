@@ -9,12 +9,17 @@ pub struct Lexed {
     pub literals: Vec<String>,
     /// The byte range of each string literal's contents within `code`.
     pub spans: Vec<(usize, usize)>,
+    /// Every literal closed before the end of the text. When one did not, the
+    /// lexer may be out of step with the source, and no span is trusted.
+    pub clean: bool,
 }
 
 impl Lexed {
-    /// Whether byte offset `pos` of `code` lies inside a string literal.
+    /// Whether byte offset `pos` of `code` lies inside a string literal. False
+    /// for every offset when the lex was not clean, so a caller that skips
+    /// matches inside literals fails closed on a lexer desync.
     pub fn in_literal(&self, pos: usize) -> bool {
-        self.spans.iter().any(|&(s, e)| s <= pos && pos < e)
+        self.clean && self.spans.iter().any(|&(s, e)| s <= pos && pos < e)
     }
 }
 
@@ -24,6 +29,7 @@ pub fn lex(src: &str) -> Lexed {
     let mut out = String::with_capacity(n);
     let mut lits = Vec::new();
     let mut spans = Vec::new();
+    let mut clean = true;
     let mut i = 0;
     while i < n {
         let c = b[i];
@@ -46,14 +52,17 @@ pub fn lex(src: &str) -> Lexed {
                     i += 1;
                 }
             }
-        } else if c == b'r' && raw_open(b, i).is_some() && (i == 0 || !is_ident(b[i - 1])) {
+        } else if c == b'r' && raw_open(b, i).is_some() && raw_start(b, i) {
             let hashes = raw_open(b, i).unwrap();
             let body = i + 2 + hashes;
             let mut close = String::from("\"");
             close.push_str(&"#".repeat(hashes));
             let end = match src[body..].find(&close) {
                 Some(j) => body + j + close.len(),
-                None => n,
+                None => {
+                    clean = false;
+                    n
+                }
             };
             let lit_end = end.saturating_sub(close.len()).max(body);
             let at = out.len() + (body - i);
@@ -65,6 +74,9 @@ pub fn lex(src: &str) -> Lexed {
             let mut j = i + 1;
             while j < n && b[j] != b'"' {
                 j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            if j >= n {
+                clean = false;
             }
             let j = j.min(n);
             spans.push((out.len() + 1, out.len() + 1 + (j - (i + 1))));
@@ -90,11 +102,19 @@ pub fn lex(src: &str) -> Lexed {
         code: out,
         literals: lits,
         spans,
+        clean,
     }
 }
 
 fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// A raw string opens at `r` when the `r` starts a token, or follows a `b`
+/// or `c` prefix that does (`br"..."`, `cr#"..."#`).
+fn raw_start(b: &[u8], i: usize) -> bool {
+    let starts = |k: usize| k == 0 || !is_ident(b[k - 1]);
+    starts(i) || (i > 0 && matches!(b[i - 1], b'b' | b'c') && starts(i - 1))
 }
 
 /// At `r`, a raw string opener `r#*"`: the number of hashes.
@@ -106,7 +126,9 @@ fn raw_open(b: &[u8], i: usize) -> Option<usize> {
     (j < b.len() && b[j] == b'"').then(|| j - i - 1)
 }
 
-/// A char literal `'x'` or `'\x'` at i: its byte length.
+/// A char literal `'x'` or `'\x'` at i: its byte length. A char form not
+/// recognised here (wider or longer escapes) holds no `"`, so it never opens a
+/// string; `'"'` and `'\"'` are both recognised.
 fn char_lit(b: &[u8], i: usize) -> Option<usize> {
     if i + 2 < b.len() && b[i + 1] != b'\\' && b[i + 1] != b'\'' && b[i + 2] == b'\'' {
         return Some(3);
@@ -146,6 +168,14 @@ mod tests {
         assert_eq!(l.literals, vec!["s // t", "q"]);
         assert!(!l.code.contains("no"));
         assert!(l.code.contains("\"s // t\""));
+    }
+
+    #[test]
+    fn prefixed_raw_strings_and_wide_chars_stay_in_step() {
+        let l = lex(r##"br"\" cr#"\"# '\u{22}' 'é' '\x22' "y""##);
+        assert_eq!(l.literals, vec!["\\", "\\", "y"]);
+        assert!(l.clean);
+        assert!(!lex("let s = \"no end").clean);
     }
 
     #[test]

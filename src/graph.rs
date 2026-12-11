@@ -1561,6 +1561,36 @@ mod tests {
         assert_eq!(cg.unresolved.len(), 1, "{:?}", cg.unresolved);
     }
 
+    // a byte or C raw string closes at its own quote: the include after it is real
+    // rivet: verifies REQ-026
+    #[test]
+    fn a_prefixed_raw_string_does_not_hide_a_real_include() {
+        for (name, text) in [
+            ("br", "let b = br\"\\\"; include!(concat!(\"a\", \"b\"));\n"),
+            (
+                "cr",
+                "let c = cr#\"\\\"#; include!(concat!(\"a\", \"b\"));\n",
+            ),
+            (
+                "char-u",
+                "let q = '\\u{22}'; let s = \"x\"; include!(concat!(\"a\", \"b\"));\n",
+            ),
+            (
+                "char-mb",
+                "let e = 'é'; let s = \"x\"; include!(concat!(\"a\", \"b\"));\n",
+            ),
+            (
+                "unterminated",
+                "let s = \"no end; include!(concat!(a, b));\n",
+            ),
+        ] {
+            let repo = tree(&format!("prefixed-{name}"), &[("c/src/lib.rs", text)]);
+            let mut cg = ClassGraph::default();
+            scan_rs(&repo, "c/src/lib.rs", "c", true, &mut cg);
+            assert_eq!(cg.unresolved.len(), 1, "{name}: {:?}", cg.unresolved);
+        }
+    }
+
     // sieve#71: gale's xtask scans for include macros by name
     // rivet: verifies REQ-026
     #[test]
