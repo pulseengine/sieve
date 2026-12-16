@@ -310,11 +310,23 @@ fn run() -> ExitCode {
     let Some(cfg_arg) = a.config.clone() else {
         return usage_error("--config is required");
     };
-    let cfg_path = if PathBuf::from(&cfg_arg).is_absolute() {
+    let mut cfg_arg = cfg_arg;
+    let mut cfg_path = if PathBuf::from(&cfg_arg).is_absolute() {
         PathBuf::from(&cfg_arg)
     } else {
         root.join(&cfg_arg)
     };
+    // DD-010: for one release both formats are read; when the YAML form sits
+    // next to the named TOML file, the YAML form wins.
+    if cfg_arg.ends_with(".toml") {
+        let yaml = config::other_format(&cfg_arg);
+        let yaml_path = PathBuf::from(config::other_format(&cfg_path.to_string_lossy()));
+        if yaml_path.is_file() {
+            eprintln!("sieve: note: reading {yaml}; {cfg_arg} is ignored while {yaml} exists");
+            cfg_arg = yaml;
+            cfg_path = yaml_path;
+        }
+    }
     let cfg_text = match std::fs::read_to_string(&cfg_path) {
         Ok(t) => t,
         Err(e) => return usage_error(&format!("{}: {e}", cfg_path.display())),
@@ -478,7 +490,7 @@ fn cmd_classify(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
                 git: false,
             };
             let ev = a.event.as_deref().unwrap_or("pull_request");
-            if ev != "pull_request" {
+            if ev != "pull_request" && !(ev == "merge_group" && cfg.merge_group_classify) {
                 return Verdict::all(cfg, format!("event {ev} is not pull_request"));
             }
             let paths = paths_from_file.clone().unwrap_or_else(|| a.paths.clone());

@@ -661,12 +661,19 @@ pub fn git_mode(
         git: true,
     };
     let ev = event.unwrap_or("");
-    if ev != "pull_request" {
+    // REQ-041: a merge_group run is classified like a pull request only when
+    // the config opts in; its base is merge_group.base_sha, its head HEAD.
+    if ev != "pull_request" && !(ev == "merge_group" && cfg.merge_group_classify) {
         return Verdict::all(
             cfg,
             format!(
-                "event {} is not pull_request",
-                if ev.is_empty() { "<none>" } else { ev }
+                "event {} is not pull_request{}",
+                if ev.is_empty() { "<none>" } else { ev },
+                if ev == "merge_group" {
+                    " (merge_group.classify is off)"
+                } else {
+                    ""
+                }
             ),
         );
     }

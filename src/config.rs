@@ -104,6 +104,10 @@ pub struct Config {
     pub no_job: Vec<String>,
     pub classes: Vec<Class>,
     pub workflows: Workflows,
+    /// REQ-041: `[merge_group] classify = true` classifies a merge_group run
+    /// from its base_sha like a pull request. Off by default: a merge_group
+    /// run selects everything.
+    pub merge_group_classify: bool,
     /// sha256 of the config bytes.
     pub digest: String,
 }
@@ -147,9 +151,29 @@ fn valid_rel(p: &str) -> bool {
         && !p.contains('\\')
 }
 
+/// Whether a config path names the YAML form (`.yaml` or `.yml`).
+pub fn is_yaml(path: &str) -> bool {
+    path.ends_with(".yaml") || path.ends_with(".yml")
+}
+
+/// The same config path in the other format: `sieve.toml` and `sieve.yaml`.
+pub fn other_format(path: &str) -> String {
+    if let Some(stem) = path.strip_suffix(".yaml").or(path.strip_suffix(".yml")) {
+        format!("{stem}.toml")
+    } else {
+        format!("{}.yaml", path.strip_suffix(".toml").unwrap_or(path))
+    }
+}
+
 pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
     use sha2::{Digest, Sha256};
-    let doc: Value = toml::from_str(text).map_err(|e| format!("{rel_path}: {e}"))?;
+    // DD-010: sieve.yaml (YAML 1.2, rivet-yaml) and sieve.toml carry the same
+    // schema; both are read into one value and checked by the same rules.
+    let doc: Value = if is_yaml(rel_path) {
+        rivet_yaml::from_str(text).map_err(|e| format!("{rel_path}: {e}"))?
+    } else {
+        toml::from_str(text).map_err(|e| format!("{rel_path}: {e}"))?
+    };
     let top = table(&doc, rel_path)?;
     check_keys(
         top,
@@ -161,6 +185,7 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
             "zephyr",
             "check",
             "workflows",
+            "merge_group",
             "class",
         ],
         rel_path,
@@ -193,6 +218,8 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
         ..Default::default()
     };
     c.run_all_files.push(rel_path.to_string());
+    // a change to the config in either format runs everything
+    c.run_all_files.push(other_format(rel_path));
     if let Some(v) = top.get("run_all") {
         let t = table(v, "run_all")?;
         check_keys(
@@ -244,6 +271,15 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
         check_keys(t, &["cmake_root_vars"], "zephyr")?;
         if let Some(v) = t.get("cmake_root_vars") {
             c.cmake_root_vars = strs(v, "zephyr.cmake_root_vars")?;
+        }
+    }
+    if let Some(v) = top.get("merge_group") {
+        let t = table(v, "merge_group")?;
+        check_keys(t, &["classify"], "merge_group")?;
+        if let Some(v) = t.get("classify") {
+            c.merge_group_classify = v
+                .as_bool()
+                .ok_or("merge_group.classify: expected true or false")?;
         }
     }
     if let Some(v) = top.get("check") {

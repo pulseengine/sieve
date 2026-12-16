@@ -363,13 +363,22 @@ pub fn cmd_check_graph(
 /// empty diff must each select every class. One `(held, message)` per case.
 pub fn fail_open_cases(root: &std::path::Path, cfg: &Config) -> Vec<(bool, String)> {
     let zero = "0".repeat(40);
-    let cases: [(Option<&str>, Option<&str>); 5] = [
+    let mut cases: Vec<(Option<&str>, Option<&str>)> = vec![
         (Some("push"), None),
         (Some("merge_group"), Some("HEAD")),
+        (Some("merge_group"), Some(zero.as_str())),
+        (Some("merge_group"), None),
         (Some("pull_request"), Some("HEAD")),
         (Some("pull_request"), Some(zero.as_str())),
         (Some("pull_request"), None),
     ];
+    // REQ-041: without the opt-in, a merge_group run with a real diff still
+    // selects everything (the parent commit gives one when it exists)
+    if !cfg.merge_group_classify
+        && crate::gitrepo::diff_names(root, "HEAD~1", "HEAD").is_ok_and(|p| !p.is_empty())
+    {
+        cases.push((Some("merge_group"), Some("HEAD~1")));
+    }
     cases
         .into_iter()
         .map(|(ev, base)| {

@@ -239,7 +239,7 @@ artifacts:
   - id: DD-010
     type: design-decision
     title: sieve.toml moves to sieve.yaml (YAML 1.2, rivet-yaml) at the next config change, with one release reading both
-    status: approved
+    status: implemented
     description: >
       The configuration file format for sieve moves from TOML to YAML 1.2 at
       the next configuration change, with a one-release overlap.
@@ -259,5 +259,10 @@ artifacts:
         published contract for the repositories that carry one (gale, relay,
         warte on 2026-12-11), so they are told before the tag that ships it,
         through the seam block sieve/config-format (sieve#72).
+      implementation: >
+        REQ-041 (sieve#75) is the configuration change: it adds the
+        merge_group key, and src/config.rs reads sieve.yaml with rivet-yaml
+        into the same schema checks as sieve.toml.
     links:
       - {type: satisfies, target: REQ-025}
+      - {type: satisfies, target: REQ-041}
