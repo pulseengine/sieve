@@ -216,6 +216,14 @@ fn r2_protection() {
         &[("sieve.toml", "[class.a]\nhand = [\"a/\"]\n")],
         "R2",
     );
+    for f in ["sieve.yaml", "sieve.yml"] {
+        owner(
+            &format!("r2-{f}"),
+            &[],
+            &[(f, "class:\n  a:\n    hand: [\"a/\"]\n")],
+            "R2",
+        );
+    }
 }
 
 // rivet: verifies REQ-039

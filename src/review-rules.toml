@@ -25,7 +25,7 @@ content = { files = [".github/*", "action.yml", "action.yaml", "scripts/*", "*.s
 [[rule]]
 id = "R2"
 title = "branch protection, rulesets and required contexts"
-paths = [".github/required-contexts.txt", "CODEOWNERS", ".github/rulesets/", ".github/settings.yml", "sieve.toml"]
+paths = [".github/required-contexts.txt", "CODEOWNERS", ".github/rulesets/", ".github/settings.yml", "sieve.toml", "sieve.yaml", "sieve.yml"]
 
 [[rule]]
 id = "R3"
