@@ -17,7 +17,7 @@ defaults:
 env:
   CARGO_TERM_COLOR: never
   # The rivet release CI validates with; matches the varve.toml
-  # layer (covalent 2026.11.29, which composes pulseengine 2026.11.46).
+  # layer (covalent 2026.12.5, which composes pulseengine 2026.11.50).
   RIVET_VERSION: v0.43.3
   # sha256 of rivet-v0.43.3-x86_64-unknown-linux-gnu.tar.gz, recorded on
   # 2026-11-26 from the release's SHA256SUMS.txt after `cosign verify-blob`
@@ -25,10 +25,10 @@ env:
   # replaced release asset fails the job instead of being trusted with its own sums.
   RIVET_SHA256: ff05c74846f6c3398a59c715c9226d7ef3ad9dbe426d68ba66243af494e1630e
   # wasmtime runs the WASI component in the Test job (REQ-031). It is not in
-  # the pinned pulseengine layer. sha256 of wasmtime-v50.0.3-x86_64-linux.tar.xz,
-  # recorded on 2026-11-20: GitHub's asset digest matched a local download.
-  WASMTIME_VERSION: v50.0.3
-  WASMTIME_SHA256: c59133a9334e96eaca5e26f0d4c35199bfe43ab34049aa254ef4b47af1361476
+  # the pinned pulseengine layer. sha256 of wasmtime-v51.0.2-x86_64-linux.tar.xz,
+  # recorded on 2026-12-18: GitHub's asset digest matched a local download.
+  WASMTIME_VERSION: v51.0.2
+  WASMTIME_SHA256: e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe
   # Built from crates.io with --locked (scripts/lockfiles.sh audit).
   CARGO_AUDIT_VERSION: 0.22.2
   # kiln and meld for the advisory kiln job. meld is the covalent layer's;
