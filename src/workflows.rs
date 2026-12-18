@@ -19,8 +19,9 @@
 //!      `[workflows.job_outputs]` map of sieve.toml gives that job; plus the
 //!      hardening listed at `job_skip_state`.
 //!  (c) the classifier fails OPEN: sieve's own classification, in process, on
-//!      push, merge_group, no base, an undiffable base and an empty diff
-//!      selects every class (the check-graph `fail-open` control).
+//!      push, no base, an undiffable base and an empty diff selects every
+//!      class, and on merge_group too unless `[merge_group] classify = true`
+//!      (REQ-041; the check-graph `fail-open` control).
 //!
 //! What this does NOT prove: that `[workflows.job_outputs]` maps each job to
 //! the output that really covers its inputs, or that the classes' input sets
@@ -51,6 +52,9 @@ const CLASSIFIER_ENV: &[(&str, &str)] = &[
     ("EVENT_NAME", "${{ github.event_name }}"),
     ("BASE_SHA", "${{ github.event.pull_request.base.sha }}"),
 ];
+/// REQ-041: the BASE_SHA a classifier step may use when merge_group.classify is on.
+const MERGE_GROUP_BASE: &str =
+    "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}";
 
 // ---------------------------------------------------------------- YAML access
 
@@ -890,7 +894,7 @@ fn record_path_ok(v: &str) -> bool {
 }
 
 /// [problems] with how classifier job `cjid` runs the classifier.
-fn classifier_wiring(wf: &Yaml, cjid: &str, cfg_path: &str) -> Vec<String> {
+fn classifier_wiring(wf: &Yaml, cjid: &str, cfg_path: &str, merge_group: bool) -> Vec<String> {
     let jobs = entries(get(wf, "jobs"));
     let job = jobs
         .iter()
@@ -920,7 +924,11 @@ fn classifier_wiring(wf: &Yaml, cjid: &str, cfg_path: &str) -> Vec<String> {
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    if env != want {
+    // REQ-041: with merge_group.classify on, BASE_SHA may also fall back to the
+    // queue's base (merge_group.base_sha); off, only the pull request form.
+    let mut want_mg = want.clone();
+    want_mg.insert("BASE_SHA".into(), MERGE_GROUP_BASE.into());
+    if env != want && !(merge_group && env == want_mg) {
         probs.push(format!(
             "{cjid}: classifier step `env:` is {env:?}, not exactly {want:?}"
         ));
@@ -1176,7 +1184,7 @@ fn job_skip_state(cfg: &Config, wf: &Wf, jid: &str, required_jids: &BTreeSet<Str
                 used,
             );
         }
-        let probs = classifier_wiring(&wf.doc, &c, &cfg.path);
+        let probs = classifier_wiring(&wf.doc, &c, &cfg.path, cfg.merge_group_classify);
         if !probs.is_empty() {
             return skippable("classifier-wiring", probs.join("; "), used);
         }
@@ -2146,7 +2154,7 @@ pub fn leaf_scope(
                 "{file}: job {j} reads needs.{c} but does not need it"
             ));
         }
-        let probs = classifier_wiring(&h, &c, &cfg.path);
+        let probs = classifier_wiring(&h, &c, &cfg.path, cfg.merge_group_classify);
         if !probs.is_empty() {
             return Err(format!("{file}: {}", probs.join("; ")));
         }

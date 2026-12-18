@@ -224,10 +224,19 @@ b-gated job build class a's code is scoped to b, and later a-only changes skip
 that job. `check-workflows` gate (d) catches this for `cargo -p` and
 `--manifest-path`; the false-skip controls cover the rest.
 
-## sieve.toml
+## sieve.toml and sieve.yaml
+
+The config is `sieve.toml` or `sieve.yaml` (YAML 1.2), with the same keys.
+When `--config` names `sieve.toml` and `sieve.yaml` sits next to it, sieve
+reads `sieve.yaml` and prints a note naming the ignored file. The release
+after the one that adds `sieve.yaml` drops `sieve.toml`. A change to either
+file selects every class.
 
 ```toml
 schema = "sieve.config.v1"
+
+[merge_group]
+classify = true                  # opt-in: classify a merge queue run from its base
 
 [run_all]
 prefixes = ["tools/"]            # added to the built-in list
@@ -447,8 +456,10 @@ protection. A file with no context left is refused. The gates are:
   a job with `if: always()` or `!cancelled()` that needs a non-required
   job passes only if a step reads that need's result (`needs.<x>.result`
   or `toJSON(needs)`);
-- (c) the classifier selects everything on push, merge_group, no base, a bad
-  base and an empty diff;
+- (c) the classifier selects everything on push, no base, a bad base and an
+  empty diff, and on merge_group unless `[merge_group] classify = true`;
+  with the opt-in, the classifier step may set
+  `BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}`;
 - (d) cross-class builds (REQ-026): a gated job whose run step names a Cargo
   package (`cargo build|run|test|... -p X`, `--package X`,
   `--manifest-path P`) must have classes that claim everything that package

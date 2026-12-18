@@ -1031,6 +1031,53 @@ artifacts:
     links:
       - {type: satisfies, target: SSC-004}
 
+  - id: REQ-041
+    type: requirement
+    title: a merge_group run is classified from its base only when the config opts in, and reads sieve.yaml or sieve.toml
+    status: implemented
+    release: v0.6.0
+    description: >
+      With `merge_group: {classify: true}` in the config, sieve classify
+      treats event merge_group like pull_request: it diffs the queue's base
+      (merge_group.base_sha) against HEAD and selects the classes of the
+      changed paths. Without the key, merge_group selects everything, as
+      before. Every fail-open path stays: no base, an unreadable base or
+      head, and an empty diff select everything, and push selects
+      everything. check-workflows gate (c) accepts a classifier step whose
+      BASE_SHA falls back to merge_group.base_sha only with the opt-in, and
+      runs the merge_group fail-open scenarios in either case. The config is
+      read from sieve.yaml (YAML 1.2, rivet-yaml) or sieve.toml with the same
+      schema; when --config names sieve.toml and sieve.yaml sits next to it,
+      sieve.yaml is read and sieve prints a note naming the ignored file.
+      A change to either file selects everything.
+    fields:
+      priority: should
+      category: functional
+      progress: >
+        2026-12-16 (sieve#75): replay on kiln's last 50 merged commits
+        (a1e90b12..1bdf8396) with kiln's draft config at sieve 73cfe04: 10
+        commits narrowed to rust=false, 12 rust=true, 28 run_all. Of 62 gated
+        jobs on the narrowed commits, 61 succeeded and 1 failed, at e5bcf69 (a
+        YAML-only change; test_memory_initialization). Owner decision: rerun to
+        prove. Six workflow_dispatch runs of kiln ci.yml: Core Tests succeeded
+        3/3 at e5bcf69 (48953755175, 48953760560, 48953766565) and 3/3 at its
+        parent 2211724a (48953773512, 48953778442, 48953783826). The only red
+        jobs in those runs are the 3 Security Audit legs and SCORE-Inspired
+        Safety Verification, the same set at both SHAs; they come from
+        lockfiles older than kiln main's advisory fixes, not from the test
+        under replay. kiln c8148cf (#757) later removed the racing reset.
+        kiln's own data, not reproduced here: 0 memory_init failures in 30
+        local runs. Verdict: a flake, so the change proceeds.
+        tests/merge_group.rs (8 tests) and
+        a_merge_group_base_is_accepted_only_with_the_opt_in; five mutations
+        (opt-in ignored, other-format run-all dropped, YAML not preferred,
+        BASE_SHA fallback without the opt-in, a merge_group fail-open case
+        dropped) each turn a test red.
+    links:
+      - {type: satisfies, target: SC-002}
+      - {type: satisfies, target: SC-005}
+      - {type: satisfies, target: REQ-025}
+
   - id: FEAT-012
     type: feature
     title: Risk-based review classifier and gate (merge-on-green or owner-review)

@@ -1081,3 +1081,27 @@ fn comment_lines_in_required_contexts_are_not_contexts() {
     assert_eq!(o.code, Some(3), "{}", o.stdout);
     assert_eq!(o.json["pass"], false);
 }
+
+// rivet: verifies REQ-041
+#[test]
+fn a_merge_group_base_is_accepted_only_with_the_opt_in() {
+    let w = W {
+        step_env: "        env:\n          EVENT_NAME: ${{ github.event_name }}\n          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}\n".into(),
+        ..W::base()
+    };
+    let on = format!("[merge_group]\nclassify = true\n{}", toml(false));
+    let f = fixture("mg-base-on", &w.render(), ONE, &on, true);
+    let o = check_in(&f.root, &[]);
+    assert_eq!(o.code, Some(0), "with the opt-in: {}", o.stdout);
+    // gate (c) runs the 7 fail-open scenarios, 3 of them merge_group
+    let t = check_in(&f.root, &["--format", "text"]);
+    assert!(
+        t.stdout.contains("sieve classify: 7 scenario(s)"),
+        "{}",
+        t.stdout
+    );
+    let f = fixture("mg-base-off", &w.render(), ONE, &toml(false), true);
+    let o = check_in(&f.root, &[]);
+    assert_eq!(o.code, Some(1), "without the opt-in: {}", o.stdout);
+    assert!(o.stdout.contains("classifier step `env:`"), "{}", o.stdout);
+}
