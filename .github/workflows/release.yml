@@ -45,6 +45,7 @@ jobs:
     # identity the varve layer accepts (it refuses branch-signed sums). To
     # re-run, delete the release and re-push the tag.
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -60,6 +61,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: [version-guard]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -130,6 +132,7 @@ jobs:
     name: Build wasm32-wasip2 component
     needs: [version-guard]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -180,6 +183,7 @@ jobs:
     name: SBOM (CycloneDX)
     needs: [version-guard]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -207,6 +211,7 @@ jobs:
     name: Create GitHub Release
     needs: [build-binaries, build-component, sbom]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
