@@ -319,7 +319,7 @@ signed release and the layer pin; `sieve review --print-rules` prints them:
 |---|---|
 | R0 | the review gate and its rules |
 | R1 | `release.yml`, `scripts/release-*`, and any workflow, action, script, Makefile or justfile that mentions cosign, attest, sigstore or `id-token: write` (any case) before or after the change |
-| R2 | `.github/required-contexts.txt`, CODEOWNERS, `.github/rulesets/`, `.github/settings.yml`, `sieve.toml` |
+| R2 | `.github/required-contexts.txt`, CODEOWNERS, `.github/rulesets/`, `.github/settings.yml`, `sieve.toml`, `sieve.yaml`, `sieve.yml` |
 | R3 | `varve.toml`, `varve-realms.toml`, `rust-toolchain(.toml)` |
 | R6 | every `.github/workflows/`, `.github/actions/` and `action.y(a)ml` edit, until a sandbox signal exists |
 | R7 | `deny.toml`, `audit.toml`, `.cargo/audit.toml`, and any added line naming a `RUSTSEC-` id (any case) in a workflow, action, script, Makefile, justfile or TOML file; a line counts as added when head has more copies of it than the merge-base |
