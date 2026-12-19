@@ -2212,7 +2212,7 @@ pub fn cmd_check_workflows(
 ) -> ExitCode {
     let format = format.unwrap_or("text");
     if !["json", "text"].contains(&format) {
-        eprintln!("sieve: unknown --format `{format}`");
+        crate::log::err!("sieve: unknown --format `{format}`");
         return ExitCode::from(2);
     }
     let at = |p: &str| -> PathBuf {
@@ -2481,18 +2481,18 @@ fn finish(r: Report, format: &str, contexts: &[String], wfdir: &Path) -> ExitCod
             "failures": r.failures,
             "refused": r.refused,
         });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        println!("{}", crate::log::json(&out));
     } else {
         println!(
             "  {} required context(s) against {}\n",
             contexts.len(),
-            wfdir.display()
+            crate::log::text(&wfdir.display().to_string())
         );
         for l in &r.text {
-            println!("{l}");
+            crate::log::out!("{l}");
         }
         for f in &r.refused {
-            println!(
+            crate::log::out!(
                 "  REFUSED [{}] {}",
                 f["input"].as_str().unwrap_or(""),
                 f["message"].as_str().unwrap_or("")
@@ -2502,12 +2502,12 @@ fn finish(r: Report, format: &str, contexts: &[String], wfdir: &Path) -> ExitCod
             "\n    UNGUARDED: that this file still matches the real branch protection was NOT\n    checked (reading protection needs admin rights the default GITHUB_TOKEN lacks).\n    The [workflows.job_outputs] map is HAND-MAINTAINED: this check proves a job reads\n    only its own outputs, not that the map is right (the false-skip controls test that).\n"
         );
         if !r.failures.is_empty() {
-            println!(
+            crate::log::out!(
                 "  FAIL: {} problem(s): a required context may not be produced, or may be skipped by something other than the change classifier",
                 r.failures.len()
             );
         } else if !r.refused.is_empty() {
-            println!("  REFUSED: {} input(s) missing", r.refused.len());
+            crate::log::out!("  REFUSED: {} input(s) missing", r.refused.len());
         } else {
             println!(
                 "  PASS: {} required context(s) map to jobs that report on every PR and in the merge queue,\n        and can be skipped only through the classifier wiring this check verifies",

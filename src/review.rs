@@ -307,7 +307,7 @@ pub fn cmd(
     if print_rules {
         if format == "json" {
             let out = json!({"schema": "sieve.review-rules.v1", "rules_digest": rules_digest(), "rules": RULES});
-            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            println!("{}", crate::log::json(&out));
         } else {
             print!("{RULES}");
         }
@@ -339,20 +339,20 @@ pub fn cmd(
             "matches": matches,
             "error": o.error,
         });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        println!("{}", crate::log::json(&out));
     } else {
-        println!("{verdict}");
+        crate::log::out!("{verdict}");
         if let Some(e) = &o.error {
-            println!("  error (fails closed): {e}");
+            crate::log::out!("  error (fails closed): {e}");
         }
         for m in &o.matches {
             match &m.evidence {
-                Some(ev) => println!("  {} {}: {} ({ev})", m.rule, m.title, m.path),
-                None => println!("  {} {}: {}", m.rule, m.title, m.path),
+                Some(ev) => crate::log::out!("  {} {}: {} ({ev})", m.rule, m.title, m.path),
+                None => crate::log::out!("  {} {}: {}", m.rule, m.title, m.path),
             }
         }
     }
-    eprintln!("sieve: review {verdict}");
+    crate::log::err!("sieve: review {verdict}");
     ExitCode::SUCCESS
 }
 

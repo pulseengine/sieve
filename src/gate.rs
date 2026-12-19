@@ -217,7 +217,7 @@ pub fn cmd(
     let (v, p, r, a, rs) = match loaded {
         Ok(x) => x,
         Err(e) => {
-            eprintln!("sieve: review-gate refused: {e}");
+            crate::log::err!("sieve: review-gate refused: {e}");
             return ExitCode::from(3);
         }
     };
@@ -239,14 +239,14 @@ pub fn cmd(
             "reasons": d.reasons,
             "notes": d.notes,
         });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        println!("{}", crate::log::json(&out));
     } else {
-        println!("review-gate: {result} ({})", d.verdict);
+        crate::log::out!("review-gate: {result} ({})", d.verdict);
         for x in &d.reasons {
-            println!("  blocked: {x}");
+            crate::log::out!("  blocked: {x}");
         }
         for x in &d.notes {
-            println!("  note: {x}");
+            crate::log::out!("  note: {x}");
         }
     }
     if d.pass {

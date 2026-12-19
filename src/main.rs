@@ -9,6 +9,7 @@ mod gate;
 mod gitrepo;
 mod graph;
 mod lex;
+mod log;
 mod observe;
 mod repo;
 mod review;
@@ -229,7 +230,7 @@ fn version() -> String {
 }
 
 pub(crate) fn usage_error(msg: &str) -> ExitCode {
-    eprintln!("sieve: {msg}\n\n{USAGE}");
+    eprintln!("sieve: {}\n\n{USAGE}", log::text(msg));
     ExitCode::from(2)
 }
 
@@ -322,7 +323,7 @@ fn run() -> ExitCode {
         let yaml = config::other_format(&cfg_arg);
         let yaml_path = PathBuf::from(config::other_format(&cfg_path.to_string_lossy()));
         if yaml_path.is_file() {
-            eprintln!("sieve: note: reading {yaml}; {cfg_arg} is ignored while {yaml} exists");
+            log::err!("sieve: note: reading {yaml}; {cfg_arg} is ignored while {yaml} exists");
             cfg_arg = yaml;
             cfg_path = yaml_path;
         }
@@ -518,17 +519,9 @@ fn cmd_classify(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
     emit(&v, format, a.explain, a.record.as_deref())
 }
 
-/// Escape a string for a log line, so a path cannot start or end a GitHub
-/// workflow command (the runner's own escaping for command data).
-fn esc(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
-}
-
 fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitCode {
-    let reason = esc(v.reason.as_deref().unwrap_or_default());
-    eprintln!(
+    let reason = log::text(v.reason.as_deref().unwrap_or_default());
+    log::err!(
         "sieve: {}",
         if v.run_all {
             format!("run_all ({reason})")
@@ -537,10 +530,10 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
         }
     );
     for n in &v.notes {
-        eprintln!("  -> {}", esc(n));
+        log::err!("  -> {n}");
     }
     for u in &v.unknown_paths {
-        eprintln!("  unknown: {}", esc(u));
+        log::err!("  unknown: {u}");
     }
     if explain {
         for (class, why) in &v.explain {
@@ -559,22 +552,19 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
                     ),
                     _ => continue,
                 };
-                eprintln!("  explain {class}: {}", esc(&line));
+                log::err!("  explain {class}: {line}");
             }
         }
     }
-    let warning = v.warn.then(|| {
-        format!(
-            "::warning title=sieve::{} -- every class selected",
-            reason.replace('\n', " ")
-        )
-    });
+    let warning = v
+        .warn
+        .then(|| format!("::warning title=sieve::{} -- every class selected", reason));
     // sieve#25: the JSON verdict (explain included) goes to --record before
     // any output is written. If it cannot be written, no output is written
     // either: the consumer's `!= 'false'` runs everything, and the job goes red.
     if let Some(f) = record {
         if let Err(e) = write_record(f, &verdict_json(v, true)) {
-            eprintln!("sieve: --record {}: {e}", esc(f));
+            log::err!("sieve: --record {f}: {e}");
             return ExitCode::from(2);
         }
     }
@@ -597,11 +587,11 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
                     .and_then(|mut fh| fh.write_all(body.as_bytes()));
                 if let Err(e) = r {
                     // No outputs written: the consumer's `!= 'false'` runs everything. Go red too.
-                    eprintln!("sieve: cannot write GITHUB_OUTPUT {f}: {e}");
+                    log::err!("sieve: cannot write GITHUB_OUTPUT {f}: {e}");
                     return ExitCode::from(2);
                 }
                 for l in &lines {
-                    eprintln!("  {l}");
+                    log::err!("  {l}");
                 }
             }
             None => print!("{body}"),
@@ -610,10 +600,7 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
         if let Some(w) = &warning {
             eprintln!("{w}");
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&verdict_json(v, explain)).unwrap()
-        );
+        println!("{}", log::json(&verdict_json(v, explain)));
     }
     ExitCode::SUCCESS
 }
@@ -712,11 +699,11 @@ fn cmd_graph(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
                 "inert_paths": inert,
                 "inputs_hash": classify::inputs_hash(cfg, &g),
             });
-            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            println!("{}", log::json(&out));
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("sieve graph: {}: {}", e.code, e.message);
+            log::err!("sieve graph: {}: {}", e.code, e.message);
             ExitCode::from(3)
         }
     }

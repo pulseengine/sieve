@@ -449,3 +449,25 @@ fn usage_and_print_rules() {
     assert_eq!(v["rules_digest"].as_str().unwrap().len(), 64);
     assert!(v["rules"].as_str().unwrap().contains("id = \"R7\""));
 }
+
+// rivet: verifies REQ-042
+#[test]
+fn a_path_cannot_put_a_command_marker_into_the_review_log() {
+    let p = ".github/workflows/##[error]x.yml";
+    let (d, base, head) = repo("marker", &[("a", "a\n")], &[(p, "on: push\n")]);
+    for format in ["text", "json"] {
+        let o = Command::new(BIN)
+            .args(["review", "--base", &base, "--head", &head])
+            .args(["--format", format])
+            .current_dir(&d)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(o.stdout).unwrap();
+        assert!(stdout.contains("[error]x.yml"), "{stdout}");
+        assert!(!stdout.contains("##["), "{format}: {stdout}");
+        if format == "json" {
+            let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(v["matches"][0]["path"], p);
+        }
+    }
+}

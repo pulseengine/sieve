@@ -66,8 +66,10 @@ not read. Only when there is no `.git` does it walk the tree, and then the docs
 rule also reads untracked files; that can only select more, never less.
 
 A path with a control character, `..`, `.` or an empty component is malformed
-and selects everything; log lines escape `%`, CR and LF so a path cannot forge
-a workflow command.
+and selects everything. In log lines sieve prints every character outside
+printable ASCII, and `#` and `%`, as `?`, so a path cannot forge a workflow
+command. The JSON carries the exact path, with `##[` written as `#\u0023[`,
+which a JSON parser reads as the same text.
 
 Symlinks at or inside a claimed path are followed: a target inside the
 repository is claimed too, a target outside makes the class always run.
