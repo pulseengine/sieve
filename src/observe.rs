@@ -81,11 +81,13 @@ pub fn cmd(
 ) -> ExitCode {
     let format = format.unwrap_or("text");
     if !["json", "text"].contains(&format) {
-        eprintln!("sieve: unknown --format `{format}`");
+        crate::log::err!("sieve: unknown --format `{format}`");
         return ExitCode::from(2);
     }
     let (Some(vp), Some(rp)) = (verdict, results) else {
-        eprintln!("sieve: observe needs --verdict <classify.json> and --results <jobs.json>");
+        crate::log::err!(
+            "sieve: observe needs --verdict <classify.json> and --results <jobs.json>"
+        );
         return ExitCode::from(2);
     };
     let load = |p: &str| -> Result<Value, String> {
@@ -95,7 +97,7 @@ pub fn cmd(
     let (v, r) = match (load(vp), load(rp)) {
         (Ok(v), Ok(r)) => (v, r),
         (Err(e), _) | (_, Err(e)) => {
-            eprintln!("sieve observe: refused: {e}");
+            crate::log::err!("sieve observe: refused: {e}");
             return ExitCode::from(3);
         }
     };
@@ -103,12 +105,12 @@ pub fn cmd(
         None => None,
         Some(Ok(c)) => Some(c),
         Some(Err(e)) => {
-            eprintln!("sieve observe: refused: {e}");
+            crate::log::err!("sieve observe: refused: {e}");
             return ExitCode::from(3);
         }
     };
     if v["schema"] != crate::CLASSIFY_SCHEMA {
-        eprintln!(
+        crate::log::err!(
             "sieve observe: refused: {vp} is not a {} verdict",
             crate::CLASSIFY_SCHEMA
         );
@@ -119,7 +121,7 @@ pub fn cmd(
         (Value::Array(a), _) => a.iter().collect(),
         (_, Some(Value::Array(a))) => a.iter().collect(),
         _ => {
-            eprintln!("sieve observe: refused: {rp} holds no job list");
+            crate::log::err!("sieve observe: refused: {rp} holds no job list");
             return ExitCode::from(3);
         }
     };
@@ -175,10 +177,10 @@ pub fn cmd(
             "skipped_jobs_run_before_merge": costs.as_ref().map(|c| c.merge_queue),
             "refused": refused,
         });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        println!("{}", crate::log::json(&out));
     } else {
         for m in &misses {
-            println!(
+            crate::log::out!(
                 "  MISS {} ({}): sieve selected none of {}",
                 m["job"].as_str().unwrap_or(""),
                 m["conclusion"].as_str().unwrap_or(""),
@@ -186,13 +188,13 @@ pub fn cmd(
             );
         }
         if let Some(c) = &costs {
-            println!(
+            crate::log::out!(
                 "  estimated saving {saved} runner-min (median cost per skipped job; {} uncosted); skipped jobs run {} merge",
                 uncosted.len(),
                 if c.merge_queue { "before" } else { "only after" }
             );
         }
-        println!(
+        crate::log::out!(
             "  {} job(s), {} gated, {} failed ({} gated); {} of {} skipped job(s) observed as misses ({} uncompared){}",
             jobs.len(),
             gated,

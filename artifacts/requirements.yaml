@@ -835,6 +835,7 @@ artifacts:
     links:
       - {type: satisfies, target: REQ-020}
       - {type: satisfies, target: REQ-021}
+      - {type: satisfies, target: REQ-042}
 
   - id: FEAT-005
     type: feature
@@ -1077,6 +1078,28 @@ artifacts:
       - {type: satisfies, target: SC-002}
       - {type: satisfies, target: SC-005}
       - {type: satisfies, target: REQ-025}
+
+  - id: REQ-042
+    type: requirement
+    title: Text sieve prints cannot carry a workflow command from a path or config into the CI log
+    status: implemented
+    release: v0.6.0
+    description: >
+      In every log line sieve prints each character outside printable ASCII,
+      and `#` and `%`, as `?`. JSON on stdout keeps the exact value and
+      writes `##[` as `#\u0023[`, which parses to the same string. The only
+      workflow command sieve emits is its own `::warning::` for an internal
+      failure.
+    fields:
+      priority: should
+      category: functional
+      verification-criteria: >
+        A changed path containing `##[error]` appears in the classify and
+        review output without `##[`, in text and in JSON, and the parsed JSON
+        holds the exact path.
+      review: author-verified only (tests/cli.rs, tests/review.rs); no independent review yet
+    links:
+      - {type: satisfies, target: REQ-020}
 
   - id: FEAT-012
     type: feature

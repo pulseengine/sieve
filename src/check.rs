@@ -51,12 +51,12 @@ pub fn cmd_check_graph(
 ) -> ExitCode {
     let format = format.unwrap_or("text");
     if !["json", "text"].contains(&format) {
-        eprintln!("sieve: unknown --format `{format}`");
+        crate::log::err!("sieve: unknown --format `{format}`");
         return ExitCode::from(2);
     }
     for c in controls {
         if !CONTROLS.contains(&c.as_str()) {
-            eprintln!(
+            crate::log::err!(
                 "sieve: unknown control `{c}` (known: {})",
                 CONTROLS.join(", ")
             );
@@ -66,11 +66,11 @@ pub fn cmd_check_graph(
     let mut dep_specs = Vec::new();
     for d in depinfo {
         let Some((class, file)) = d.split_once('=') else {
-            eprintln!("sieve: --depinfo takes <class>=<file.d>");
+            crate::log::err!("sieve: --depinfo takes <class>=<file.d>");
             return ExitCode::from(2);
         };
         if !cfg.classes.iter().any(|c| c.name == class) {
-            eprintln!("sieve: --depinfo: no class `{class}`");
+            crate::log::err!("sieve: --depinfo: no class `{class}`");
             return ExitCode::from(2);
         }
         dep_specs.push((class.to_string(), file.to_string()));
@@ -325,10 +325,10 @@ pub fn cmd_check_graph(
             "failures": r.failures,
             "refused": r.refused,
         });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        println!("{}", crate::log::json(&out));
     } else {
         for f in &r.failures {
-            println!(
+            crate::log::out!(
                 "  FAIL [{}] {}: {}",
                 f["control"].as_str().unwrap_or(""),
                 f["code"].as_str().unwrap_or(""),
@@ -336,13 +336,13 @@ pub fn cmd_check_graph(
             );
         }
         for f in &r.refused {
-            println!(
+            crate::log::out!(
                 "  REFUSED [{}] {}",
                 f["control"].as_str().unwrap_or(""),
                 f["message"].as_str().unwrap_or("")
             );
         }
-        println!(
+        crate::log::out!(
             "  {}/{} control(s) hold; {} refused",
             r.n - r.failures.len(),
             r.n,

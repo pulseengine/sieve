@@ -593,3 +593,51 @@ fn moving_a_claimed_directory_turns_the_scheduled_check_graph_red() {
         assert!(out.contains(want), "{name}: {out}");
     }
 }
+
+/// Run classify on one changed path and return (stdout, stderr).
+fn classify_log(dir: &Path, path: &str, format: &str) -> (String, String) {
+    let o = Command::new(BIN)
+        .args(["classify", "--config", "sieve.toml", "--explain"])
+        .args(["--format", format, "--paths", path])
+        .current_dir(dir)
+        .env_remove("GATE_PROBE_FILES")
+        .env_remove("SIEVE_FAULT")
+        .env_remove("GITHUB_OUTPUT")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    (
+        String::from_utf8(o.stdout).unwrap(),
+        String::from_utf8(o.stderr).unwrap(),
+    )
+}
+
+// rivet: verifies REQ-042
+#[test]
+fn a_path_cannot_put_a_command_marker_into_the_log() {
+    let d = tree("marker");
+    // Claimed by class a: the explain line. Claimed by nothing: the reason,
+    // the note and the unknown-path line.
+    for p in ["a/##[error]x.rs", "zz/##[error]x.rs"] {
+        for format in ["json", "github-output"] {
+            let (stdout, stderr) = classify_log(&d, p, format);
+            assert!(stderr.contains("[error]x.rs"), "path not logged: {stderr}");
+            assert!(!stderr.contains("##["), "{format}: {stderr}");
+            assert!(!stdout.contains("##["), "{format}: {stdout}");
+        }
+    }
+}
+
+// rivet: verifies REQ-042
+#[test]
+fn the_json_verdict_still_carries_the_exact_path() {
+    let d = tree("marker-json");
+    let p = "a/##[error]100% é.rs";
+    let (stdout, stderr) = classify_log(&d, p, "json");
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["explain"]["a"][0]["path"], p);
+    assert!(
+        stderr.contains("explain a: a/??[error]100? ?.rs via"),
+        "{stderr}"
+    );
+}

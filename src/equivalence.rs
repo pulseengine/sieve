@@ -109,14 +109,14 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
     let commits = match gitrepo::first_parent_commits(&root, &o.refspec, o.commits) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("sieve equivalence: refused: {e}");
+            crate::log::err!("sieve equivalence: refused: {e}");
             return ExitCode::from(3);
         }
     };
     let tmp = match private_dir() {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("sieve equivalence: refused: {e}");
+            crate::log::err!("sieve equivalence: refused: {e}");
             return ExitCode::from(3);
         }
     };
@@ -228,37 +228,37 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
             "classes_uncompared": uncompared,
             "refused": refused,
         });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        println!("{}", crate::log::json(&out));
     } else {
         for n in &narrower {
-            println!(
+            crate::log::out!(
                 "  NARROWER {} lost {}",
                 n["commit"].as_str().unwrap_or(""),
                 n["lost"]
             );
         }
         for n in &accepted {
-            println!(
+            crate::log::out!(
                 "  ACCEPTED-NARROWER {} lost {} (--accept-narrowing)",
                 n["commit"].as_str().unwrap_or(""),
                 n["lost"]
             );
         }
         for k in &skipped {
-            println!(
+            crate::log::out!(
                 "  SKIPPED {} ({})",
                 k["commit"].as_str().unwrap_or(""),
                 k["reason"].as_str().unwrap_or("")
             );
         }
         for e in &errors {
-            println!(
+            crate::log::out!(
                 "  ERROR {} {}",
                 e["commit"].as_str().unwrap_or(""),
                 e["error"].as_str().unwrap_or("")
             );
         }
-        println!(
+        crate::log::out!(
             "  {} commit(s), {} compared, {} skipped: {} identical, {} wider, {} narrower, {} accepted narrower ({:?}), {} error(s); classes compared {:?}, uncompared {:?}",
             commits.len(),
             compared,
