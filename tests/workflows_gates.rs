@@ -1105,3 +1105,135 @@ fn a_merge_group_base_is_accepted_only_with_the_opt_in() {
     assert_eq!(o.code, Some(1), "without the opt-in: {}", o.stdout);
     assert!(o.stdout.contains("classifier step `env:`"), "{}", o.stdout);
 }
+
+/// The baseline, whose only required check is "The Gate", plus a job `late`
+/// that is not required. Returns the check's result and what it says about it.
+fn with_late(name: &str, late: &str) -> (Out, Vec<serde_json::Value>) {
+    let y = W::base().render() + "  late:\n    runs-on: ubuntu-24.04\n" + late;
+    let f = fixture(name, &y, ONE, &toml(false), true);
+    let o = check_in(&f.root, &[]);
+    let jobs = o.json["not_checked"].as_array().cloned();
+    let jobs = jobs.unwrap_or_else(|| panic!("no not_checked list: {}", o.stdout));
+    (o, jobs)
+}
+
+// sieve#89
+// rivet: verifies REQ-053
+#[test]
+fn a_job_that_is_not_required_and_reads_an_output_is_named() {
+    let steps = "    steps: [{run: 'true'}]\n";
+    let need = "    needs: changes\n";
+    let eq = "    if: ${{ needs.changes.outputs.zephyr == 'true' }}\n";
+    // (name, job, the level it is listed with, part of the message)
+    for (name, late, level, says) in [
+        (
+            "late-eq-true",
+            format!("{need}{eq}{steps}"),
+            "warning",
+            "is not `!cancelled()",
+        ),
+        (
+            "late-index",
+            format!("{need}    if: needs['changes'].outputs['zephyr'] == 'true'\n{steps}"),
+            "warning",
+            "is not `!cancelled()",
+        ),
+        (
+            "late-tojson",
+            format!("{need}    if: contains(toJSON(needs), 'true')\n{steps}"),
+            "warning",
+            "is not `!cancelled()",
+        ),
+        (
+            "late-not-needed",
+            format!("    if: {GOOD_IF}\n{steps}"),
+            "warning",
+            "does not need it",
+        ),
+        (
+            "late-unwired",
+            format!(
+                "{need}    if: {}\n{steps}",
+                GOOD_IF.replace("zephyr", "proofs")
+            ),
+            "warning",
+            "does not wire",
+        ),
+        (
+            "late-step-if",
+            format!("{need}    steps:\n      - if: needs.changes.outputs.zephyr == 'true'\n        run: 'true'\n"),
+            "warning",
+            "step 0 has",
+        ),
+        (
+            "late-good",
+            format!("{need}    if: {GOOD_IF}\n{steps}"),
+            "note",
+            "the form of a required job",
+        ),
+        (
+            "late-in-run",
+            format!("{need}    steps:\n      - run: echo ${{{{ needs.changes.outputs.zephyr }}}}\n"),
+            "note",
+            "outside a condition",
+        ),
+    ] {
+        let (o, jobs) = with_late(name, &late);
+        // listed, but no reason to fail: the required checks are in order
+        assert_eq!(o.code, Some(0), "{name}: {}", o.stdout);
+        assert_eq!(o.json["pass"], true, "{name}");
+        assert_eq!(jobs.len(), 1, "{name}: {jobs:?}");
+        assert_eq!(jobs[0]["job"], "late", "{name}");
+        assert_eq!(jobs[0]["workflow"], "w.yml", "{name}");
+        assert_eq!(jobs[0]["level"], level, "{name}: {jobs:?}");
+        let msg = jobs[0]["message"].as_str().unwrap();
+        assert!(msg.contains(says), "{name}: {msg}");
+    }
+}
+
+// sieve#89
+// rivet: verifies REQ-053
+#[test]
+fn a_job_that_reads_no_output_or_is_required_is_not_listed_as_unchecked() {
+    let steps = "    steps: [{run: 'true'}]\n";
+    for (name, late) in [
+        ("late-no-need", steps.to_string()),
+        ("late-need-only", format!("    needs: changes\n{steps}")),
+        (
+            "late-result",
+            format!("    needs: changes\n    if: needs.changes.result == 'success'\n{steps}"),
+        ),
+        // the output of a job that does not run sieve
+        (
+            "late-other",
+            format!("    needs: other\n    if: needs.other.outputs.x == 'true'\n{steps}"),
+        ),
+        (
+            "late-tojson-other",
+            format!("    needs: other\n    if: contains(toJSON(needs), 'x')\n{steps}"),
+        ),
+    ] {
+        let (o, jobs) = with_late(name, &late);
+        assert_eq!(o.code, Some(0), "{name}: {}", o.stdout);
+        assert_eq!(jobs, Vec::<serde_json::Value>::new(), "{name}");
+    }
+}
+
+// sieve#89: the text a person reads says it too, next to the PASS
+// rivet: verifies REQ-053
+#[test]
+fn the_text_output_names_the_unchecked_job_next_to_the_result() {
+    let y = W::base().render()
+        + "  late:\n    name: Late Job\n    runs-on: ubuntu-24.04\n    needs: changes\n    if: needs.changes.outputs.zephyr == 'true'\n    steps: [{run: 'true'}]\n";
+    let f = fixture("late-text", &y, ONE, &toml(false), true);
+    let o = check_in(&f.root, &["--format", "text"]);
+    assert_eq!(o.code, Some(0), "{}", o.stdout);
+    let line = |s: &str| o.stdout.lines().find(|l| l.contains(s)).map(str::to_string);
+    let w = line("Late Job").unwrap_or_else(|| panic!("job not named: {}", o.stdout));
+    assert!(w.contains("WARNING") && w.contains("[w.yml]"), "{w}");
+    let after = o.stdout.split("PASS:").nth(1).expect("no PASS line");
+    assert!(
+        after.contains("NOT CHECKED: 1 job(s)") && after.contains("1 with a warning"),
+        "{after}"
+    );
+}

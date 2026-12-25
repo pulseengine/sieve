@@ -1929,6 +1929,80 @@ wrote false and then failed would skip the job"
     Ok((cs.into_iter().next().unwrap(), outs))
 }
 
+fn needs_of(job: &Yaml) -> Vec<String> {
+    match get(job, "needs") {
+        Some(Yaml::String(s)) => vec![s.clone()],
+        Some(Yaml::Sequence(a)) => a.iter().map(py_str).collect(),
+        _ => vec![],
+    }
+}
+
+/// sieve#89: what to say about a job outside the required checks that reads an
+/// output of a classifier job: (whether it is a warning, the message). `None`
+/// if it reads none. Only conditions are judged, nothing else about the job.
+fn unchecked_reader(cfg: &Config, wf: &Yaml, job: &Yaml) -> Option<(bool, String)> {
+    let cls = classifier_jobs(wf);
+    if cls.is_empty() {
+        return None;
+    }
+    let needs = needs_of(job);
+    let ids: Vec<String> = cls.keys().map(|c| regex::escape(c)).collect();
+    let direct = Regex::new(&format!(
+        r"(?i)\bneeds\s*\.\s*(({})|\*)\s*\.\s*(outputs\b|\*)",
+        ids.join("|")
+    ))
+    .unwrap();
+    // the whole object holds only the outputs of the jobs this one needs
+    let whole = Regex::new(r"(?i)\btojson\s*\(\s*needs\b").unwrap();
+    let needs_cls = needs.iter().any(|n| cls.contains_key(n));
+    let reads = |s: &str| {
+        let s = dotted(s);
+        direct.is_match(&s) || (needs_cls && whole.is_match(&s))
+    };
+    if let Some(cond) = get_nn(job, "if").map(py_str).filter(|c| reads(c)) {
+        let bad = match parse_gate_if(&cond) {
+            Err(why) => Some(why),
+            Ok((c, outs)) => match cls.get(&c) {
+                None => Some(format!(
+                    "`if:` reads needs.{c}, which does not run `sieve classify`"
+                )),
+                Some(_) if !needs.contains(&c) => Some(format!(
+                    "`if:` reads needs.{c} but the job does not need it"
+                )),
+                Some((_, wired)) => {
+                    let probs = classifier_wiring(wf, &c, &cfg.path, cfg.merge_group_classify);
+                    if probs.is_empty() {
+                        outs.iter().find(|o| !wired.contains(*o)).map(|o| {
+                            format!("`if:` reads output {o:?}, which job {c} does not wire to the classifier step")
+                        })
+                    } else {
+                        Some(probs.join("; "))
+                    }
+                }
+            },
+        };
+        if let Some(why) = bad {
+            return Some((true, why));
+        }
+    }
+    for (i, st) in list(get(job, "steps")).iter().enumerate() {
+        let sif = get(st, "if").map(py_str).unwrap_or_default();
+        if reads(&sif) {
+            let label = get_nn(st, "name").map_or(i.to_string(), py_str);
+            return Some((
+                true,
+                format!("step {label} has `if: {sif}`: the job is green when that step is skipped"),
+            ));
+        }
+    }
+    if get_nn(job, "if").map(py_str).is_some_and(|c| reads(&c)) {
+        return Some((false, "its `if:` has the form of a required job".into()));
+    }
+    let mut text = String::new();
+    flatten(job, &mut text);
+    reads(&text).then(|| (false, "it reads the output outside a condition".into()))
+}
+
 struct Skip {
     problem: Option<Problem>,
     /// (classifier job, output) pairs this job reads.
@@ -1967,11 +2041,7 @@ fn job_skip_state(
         .unwrap_or(&Yaml::Null);
     let name = job_name(job, jid);
     let cls = classifier_jobs(&wf.doc);
-    let needs: Vec<String> = match get(job, "needs") {
-        Some(Yaml::String(s)) => vec![s.clone()],
-        Some(Yaml::Sequence(a)) => a.iter().map(py_str).collect(),
-        _ => vec![],
-    };
+    let needs = needs_of(job);
     let cond = get_nn(job, "if");
     let mut used = vec![];
 
@@ -2195,6 +2265,8 @@ struct Report {
     n: usize,
     failures: Vec<serde_json::Value>,
     refused: Vec<serde_json::Value>,
+    /// Jobs outside the required checks that read an output of sieve.
+    not_checked: Vec<serde_json::Value>,
     ok: Vec<(String, String)>,
     text: Vec<String>,
 }
@@ -2424,6 +2496,30 @@ pub fn cmd_check_workflows(
         }
     }
 
+    // sieve#89: the conditions above are checked for required jobs only. Name
+    // every other job that reads an output of sieve, so a PASS cannot be read
+    // as a word about it. A wrong condition there warns; it does not fail.
+    for (wi, wf) in wfs.iter().enumerate() {
+        for (jid, job) in entries(get(&wf.doc, "jobs")) {
+            if required_jids.get(&wi).is_some_and(|j| j.contains(&jid)) {
+                continue;
+            }
+            let Some((warn, msg)) = unchecked_reader(cfg, &wf.doc, job) else {
+                continue;
+            };
+            let name = job_name(job, &jid);
+            r.text.push(format!(
+                "    {:<14} {name}   [{}] -- reads an output of sieve and is not a required check: {msg}",
+                if warn { "WARNING" } else { "not checked" },
+                wf.file
+            ));
+            r.not_checked.push(json!({
+                "workflow": wf.file, "job": jid, "name": name,
+                "level": if warn { "warning" } else { "note" }, "message": msg,
+            }));
+        }
+    }
+
     // never-skip guard jobs (REQ-028): each runs on every pull request and in
     // the merge queue, and does its work. Fail closed on anything that could
     // skip it or empty it: an if: beyond always()/!cancelled() on the job, on
@@ -2533,6 +2629,7 @@ fn finish(r: Report, format: &str, contexts: &[String], wfdir: &Path) -> ExitCod
             "checks": r.n,
             "failures": r.failures,
             "refused": r.refused,
+            "not_checked": r.not_checked,
         });
         println!("{}", crate::log::json(&out));
     } else {
@@ -2567,6 +2664,14 @@ fn finish(r: Report, format: &str, contexts: &[String], wfdir: &Path) -> ExitCod
             );
             crate::log::out!(
                 "        and can be skipped only through the classifier wiring this check verifies"
+            );
+        }
+        if !r.not_checked.is_empty() {
+            let warned = r.not_checked.iter().filter(|j| j["level"] == "warning");
+            crate::log::out!(
+                "  NOT CHECKED: {} job(s) outside the required checks read an output of sieve, {} with a warning (see above)",
+                r.not_checked.len(),
+                warned.count()
             );
         }
     }
