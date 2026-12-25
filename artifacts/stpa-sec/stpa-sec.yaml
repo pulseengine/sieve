@@ -131,3 +131,44 @@ artifacts:
       fail. Owner decision via pulseengine.eu, 2026-12-01.
     links:
       - {type: prevents-sec-hazard, target: SH-004}
+
+  - id: SH-005
+    type: sec-hazard
+    title: The CI log holds text from a pull request that the runner or a reader takes for a genuine message
+    status: draft
+    description: >
+      Text sieve printed from a path, a file, an argument or a crash message
+      is read as a workflow command, or as a statement by sieve.
+    fields:
+      cia-impact: [integrity]
+      severity: low
+    links:
+      - {type: leads-to-sec-loss, target: SL-002}
+
+  - id: SSC-005
+    type: sec-constraint
+    title: Every text sieve prints must pass one filter that no workflow command survives
+    status: draft
+    links:
+      - {type: prevents-sec-hazard, target: SH-005}
+
+  - id: SH-006
+    type: sec-hazard
+    title: sieve reads a file that is not part of the change it judges
+    status: draft
+    description: >
+      A link in the pull request makes sieve open a file outside the
+      repository or in .git, and an error message prints a line of it into the
+      log.
+    fields:
+      cia-impact: [confidentiality]
+      severity: medium
+    links:
+      - {type: leads-to-sec-loss, target: SL-001}
+
+  - id: SSC-006
+    type: sec-constraint
+    title: sieve must read only regular files of the repository itself
+    status: draft
+    links:
+      - {type: prevents-sec-hazard, target: SH-006}

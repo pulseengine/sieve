@@ -3,7 +3,8 @@
 //! string is not a comment and a `'"'` char literal opens no string.
 
 pub struct Lexed {
-    /// The source without comments; string and char literals kept verbatim.
+    /// The source without comments. String and char literals are kept; a raw
+    /// string is written as an ordinary one with the same value.
     pub code: String,
     /// The raw contents of every string literal (escapes not processed).
     pub literals: Vec<String>,
@@ -19,7 +20,8 @@ impl Lexed {
     /// for every offset when the lex was not clean, so a caller that skips
     /// matches inside literals fails closed on a lexer desync.
     pub fn in_literal(&self, pos: usize) -> bool {
-        self.clean && self.spans.iter().any(|&(s, e)| s <= pos && pos < e)
+        let i = self.spans.partition_point(|&(_, e)| e <= pos);
+        self.clean && self.spans.get(i).is_some_and(|&(s, _)| s <= pos)
     }
 }
 
@@ -31,6 +33,10 @@ pub fn lex(src: &str) -> Lexed {
     let mut spans = Vec::new();
     let mut clean = true;
     let mut i = 0;
+    // rustc drops a first line `#!...`; `#![` begins an attribute
+    if src.starts_with("#!") && !src[2..].trim_start().starts_with('[') {
+        i = src.find('\n').unwrap_or(n);
+    }
     while i < n {
         let c = b[i];
         if b[i..].starts_with(b"//") {
@@ -39,6 +45,7 @@ pub fn lex(src: &str) -> Lexed {
                 None => n,
             };
         } else if b[i..].starts_with(b"/*") {
+            out.push(' '); // `mod/**/a` is two words
             let mut depth = 1;
             i += 2;
             while i < n && depth > 0 {
@@ -57,18 +64,22 @@ pub fn lex(src: &str) -> Lexed {
             let body = i + 2 + hashes;
             let mut close = String::from("\"");
             close.push_str(&"#".repeat(hashes));
-            let end = match src[body..].find(&close) {
-                Some(j) => body + j + close.len(),
+            let (lit_end, end) = match src[body..].find(&close) {
+                Some(j) => (body + j, body + j + close.len()),
                 None => {
                     clean = false;
-                    n
+                    (n, n)
                 }
             };
-            let lit_end = end.saturating_sub(close.len()).max(body);
-            let at = out.len() + (body - i);
-            spans.push((at, at + (lit_end.min(n) - body)));
-            lits.push(src[body..lit_end.min(n)].to_string());
-            out.push_str(&src[i..end]);
+            // written as an ordinary literal, so every scan reads both forms
+            let lit = src[body..lit_end]
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            out.push('"');
+            spans.push((out.len(), out.len() + lit.len()));
+            out.push_str(&lit);
+            out.push('"');
+            lits.push(lit);
             i = end;
         } else if c == b'"' {
             let mut j = i + 1;
@@ -85,7 +96,13 @@ pub fn lex(src: &str) -> Lexed {
             i = j + 1;
         } else if c == b'\'' {
             if let Some(len) = char_lit(b, i) {
-                out.push_str(&src[i..i + len]);
+                // a bracket or quote as a character opens and closes nothing
+                let lit = &src[i..i + len];
+                if lit.contains(['{', '}', '(', ')', '[', ']', '"']) {
+                    out.push_str("'_'");
+                } else {
+                    out.push_str(lit);
+                }
                 i += len;
             } else {
                 // a lifetime or label (`'a`, `'_`) is not a literal; any other
@@ -167,21 +184,40 @@ fn char_lit(b: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// Process the escapes that matter for paths in a literal's raw contents.
+/// A literal's value: its raw contents with the escapes processed.
 pub fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
+    let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
-        if c == '\\' {
-            match it.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some(o) => out.push(o),
-                None => {}
-            }
-        } else {
+        if c != '\\' {
             out.push(c);
+            continue;
         }
+        let code = match it.next() {
+            Some('n') => Some(0x0a),
+            Some('t') => Some(0x09),
+            Some('r') => Some(0x0d),
+            Some('0') => Some(0),
+            Some('x') => {
+                let hex: String = it.by_ref().take(2).collect();
+                u32::from_str_radix(&hex, 16).ok()
+            }
+            Some('u') if it.peek() == Some(&'{') => {
+                let hex: String = it.by_ref().skip(1).take_while(|&c| c != '}').collect();
+                u32::from_str_radix(&hex.replace('_', ""), 16).ok()
+            }
+            // a backslash at the end of a line joins it with the next text
+            Some('\n') => {
+                while it.next_if(|c| c.is_whitespace()).is_some() {}
+                None
+            }
+            Some(o) => {
+                out.push(o);
+                None
+            }
+            None => None,
+        };
+        out.extend(code.and_then(char::from_u32));
     }
     out
 }
@@ -201,7 +237,8 @@ mod tests {
     #[test]
     fn prefixed_raw_strings_and_wide_chars_stay_in_step() {
         let l = lex(r##"br"\" cr#"\"# '\u{22}' 'é' '\x22' ['é','"'] "y" '"'"##);
-        assert_eq!(l.literals, vec!["\\", "\\", "y"]);
+        assert_eq!(l.literals, vec!["\\\\", "\\\\", "y"]);
+        assert_eq!(unescape(&l.literals[0]), "\\");
         assert!(l.clean);
         assert!(!lex("let s = \"no end").clean);
         // a quote that is neither a char nor a lifetime or label
@@ -220,6 +257,18 @@ mod tests {
             let l = lex(&format!(r#"[{c},'"'] "y" '"'"#));
             assert_eq!(l.literals, vec!["y"], "{c}");
         }
+    }
+
+    #[test]
+    fn a_literal_has_the_value_the_compiler_gives_it() {
+        let l = lex(r##"r#"a"b\c"# "d\u{2e}\x2e\"\\" "e\
+              f""##);
+        let v: Vec<String> = l.literals.iter().map(|x| unescape(x)).collect();
+        assert_eq!(v, vec!["a\"b\\c", "d..\"\\", "ef"]);
+        for (s, e) in &l.spans {
+            assert!(l.in_literal(*s) && !l.in_literal(*e));
+        }
+        assert!(!lex("r\"\u{e9}").clean); // cut inside a raw string
     }
 
     #[test]

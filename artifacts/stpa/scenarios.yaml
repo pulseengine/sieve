@@ -1,0 +1,396 @@
+# The classifier as controller: the ways it can act wrongly, one scenario
+# each, and the constraint that inverts it. Losses, hazards and system
+# constraints are in the files beside this one and in ../stpa-sec.
+artifacts:
+  - id: C-001
+    type: controller
+    title: sieve classify, run in a consumer's classifier job
+    status: draft
+    description: >
+      Reads the changed paths, the config and the repository's files, and
+      tells the workflow per class whether its jobs have to run.
+    fields:
+      controller-type: automated
+      source-file: src/classify.rs
+      process-model:
+        - which files each class's jobs read (build graph plus hand entries)
+        - which files the change touches
+
+  # 1. the worst case
+  - id: UCA-001
+    type: uca
+    title: classify reports a class as false although the change touches a file its jobs read
+    status: draft
+    fields:
+      uca-type: providing
+      control-action: class output false
+      context: A pull request in which that file is changed and no other path selects the class.
+      rationale: The job is skipped, and a defect it would have found merges behind a green check.
+    links:
+      - {type: issued-by, target: C-001}
+      - {type: leads-to-hazard, target: H-001}
+      - {type: leads-to-hazard, target: H-003}
+
+  - id: LS-001
+    type: loss-scenario
+    title: A job reads a file at run time that neither the build graph nor the config names
+    status: draft
+    description: >
+      Chain: a job's script or test opens a file by a path built at run time
+      (no include!, manifest, Bazel or dep-info edge); nobody lists it by hand;
+      a pull request changes only that file; the class's not_read list or
+      [inert] covers it by mistake; the job's class is false; the job is
+      skipped (H-001); the defect merges and the green check claims a run that
+      did not happen.
+      Held by: a file on no list runs the class (REQ-047), an input
+      sieve sees but cannot resolve makes its class always run,
+      check-graph compares the list with the graph and --depinfo the graph
+      with what the compiler read, and sieve unread --copy makes a copy without
+      the listed files, where a run of the job fails if it needs one.
+      Tests: tests/corpus.rs (both directions),
+      an_unresolved_input_is_in_the_json_with_a_code and
+      toolchain_pins_dep_info_cannot_see_run_everything in tests/cli.rs,
+      what_cannot_be_resolved_fails_closed in tests/cross_class.rs.
+      Not closed: a wrong entry is found only when the consumer runs its jobs
+      without the listed files, and not when the job ignores that a file is
+      missing. Found from outside as well: planted faults in plant and sieve
+      observe.
+    fields:
+      scenario-type: inadequate-process-model
+      process-model-flaw: The class's input set is smaller than what its jobs read.
+      causal-factors:
+        - a path built at run time
+        - a wrong not_read or inert entry in the consumer's config
+    links:
+      - {type: caused-by-uca, target: UCA-001}
+      - {type: leads-to-hazard, target: H-001}
+      - {type: leads-to-hazard, target: H-003}
+
+  - id: CC-001
+    type: controller-constraint
+    title: classify must report false only when no changed path is an input of the class
+    status: draft
+    fields:
+      constraint: >
+        A class is false only if every changed path is inert or on the class's
+        own not_read list, its graph claims none of them, and it has no
+        unresolved input. A claim by another class is no evidence.
+    links:
+      - {type: constrains-controller, target: C-001}
+      - {type: inverts-uca, target: UCA-001}
+      - {type: prevents, target: H-001}
+      - {type: prevents, target: H-003}
+
+  - id: LS-003
+    type: loss-scenario
+    title: An input is written in a form the graph does not recognise
+    status: draft
+    description: >
+      Chain: a crate, BUILD file or CMake file names an input in a form sieve
+      does not know (a [patch] of the workspace root, include_str! with
+      braces, a rule label of another Bazel package, a quoted CMake path);
+      sieve neither claims it nor reports it as unresolved. Until v0.5.0 a
+      claim by another class was then enough to leave the class false and
+      skip its job (H-001). No attacker is needed. Found by two independent
+      readers on 2026-12-24 in more than seventy forms, all of them silent.
+      Held by: the class is false only for files on its own not_read list
+      (REQ-047), so an unknown form runs the job; tests/second_reader.rs,
+      tests/missed_inputs.rs.
+      Not closed: a list that names such a file by mistake (LS-001); the graph
+      then cannot contradict it.
+    fields:
+      scenario-type: inadequate-process-model
+      process-model-flaw: No entry and no warning look the same as no input.
+      causal-factors:
+        - the scan matches text forms, not the language
+        - a form that matches nothing leaves no trace
+    links:
+      - {type: caused-by-uca, target: UCA-001}
+      - {type: leads-to-hazard, target: H-001}
+      - {type: leads-to-hazard, target: H-003}
+
+  # 2. the crash
+  - id: UCA-002
+    type: uca
+    title: classify ends without a verdict
+    status: draft
+    fields:
+      uca-type: not-providing
+      control-action: class outputs
+      context: An input makes the process abort, which no error handling in sieve can catch.
+      rationale: >
+        With the documented condition (needs.C.result != 'success') every
+        gated job runs, so nothing is skipped. A consumer that tests the
+        outputs only would read the missing verdict as "nothing to run".
+    links:
+      - {type: issued-by, target: C-001}
+      - {type: leads-to-hazard, target: H-002}
+
+  - id: LS-002
+    type: loss-scenario
+    title: A deeply nested YAML file overflows the stack
+    status: draft
+    description: >
+      Chain: a pull request adds a workflow or config file nested thousands of
+      levels deep, or a chain of aliases; the parser recurses once per level;
+      the stack overflows and the process aborts, past the handler that turns
+      a panic into run_all; the classifier job fails without outputs (H-002).
+      Effect with the documented wiring: every gated job runs and the pull
+      request stays red. With wiring that ignores the classifier's result
+      the jobs are skipped and the defect merges. check-workflows refuses that wiring.
+      Held by: the depth is bounded before parsing. Tests:
+      tests/deep_yaml.rs, a_workflow_nested_too_deep_selects_everything in
+      tests/leaf_scope.rs, the unit tests in src/yaml.rs.
+    fields:
+      scenario-type: controller-failure
+      causal-factors:
+        - a recursive parser
+        - an abort cannot be caught like a panic
+        - input under the pull request author's control
+    links:
+      - {type: caused-by-uca, target: UCA-002}
+      - {type: leads-to-hazard, target: H-002}
+
+  - id: LS-004
+    type: loss-scenario
+    title: A long chain of packages overflows the stack
+    status: draft
+    description: >
+      Chain: thousands of crates or Bazel packages depend on each other in a
+      row; the walk calls itself once for each; the stack overflows and the
+      program is killed without outputs (H-002). A job wired through the
+      documented if: form still runs; one that reads the outputs directly is
+      skipped. Seen with 20,000 packages. A megabyte of unclosed macro calls
+      and a matrix of 12 axes had the same effect through time and memory.
+      Held by: the walks use a list; a macro scan ends at the first call
+      without an end; a matrix is built up to 4096 rows
+      (long_chains_and_repeated_macros_end,
+      a_matrix_larger_than_github_allows_does_not_fill_the_memory).
+    fields:
+      scenario-type: inadequate-control-algorithm
+      causal-factors:
+        - recursion over repository content
+        - no limit on work that grows faster than the input
+    links:
+      - {type: caused-by-uca, target: UCA-002}
+      - {type: leads-to-hazard, target: H-002}
+
+  - id: CC-002
+    type: controller-constraint
+    title: classify must end with a verdict or a non-zero exit for every input file
+    status: draft
+    fields:
+      constraint: >
+        An input that cannot be parsed within fixed bounds is an unreadable
+        file. A workflow file then selects everything; a config file is an
+        error with exit 2. The process never aborts on it.
+    links:
+      - {type: constrains-controller, target: C-001}
+      - {type: inverts-uca, target: UCA-002}
+      - {type: prevents, target: H-002}
+
+  # 3. the log
+  - id: SUCA-001
+    type: sec-uca
+    title: sieve prints text from a pull request to the log without filtering it
+    status: draft
+    fields:
+      uca-type: providing
+      context: >
+        A path, a config value, an argument or a crash message is printed in a
+        CI job, where the runner reads some line forms as commands.
+      adversarial-causation: >
+        The author of a pull request chooses a file name or file content that
+        holds a workflow command, and makes sieve print it.
+      attacker-type: external-network
+    links:
+      - {type: issued-by, target: C-001}
+      - {type: leads-to-sec-hazard, target: SH-005}
+
+  - id: SS-001
+    type: sec-scenario
+    title: A message bypasses the log filter
+    status: draft
+    description: >
+      Chain: sieve filters what it prints, but one way out is missed (a crash
+      message, an argument that is not UTF-8, a new print call); text from the
+      pull request reaches the log as written; the runner takes it for a
+      command, or a reader takes it for a message of sieve or the runner
+      (SH-005); the log no longer shows reliably what the classifier did. The verdict itself is not changed: it goes to the outputs file.
+      Held by: all output goes through src/log.rs. Tests:
+      tests/log_output.rs, which also fails when a source file prints any other
+      way, and a_path_cannot_put_a_command_marker_into_the_log in tests/cli.rs.
+    fields:
+      scenario-type: adversarial-process-interaction
+      attack-vector: network
+      attacker-type: external-network
+      cia-impact: [integrity]
+      causal-factors:
+        - more than one way to print
+        - messages produced outside sieve's own code
+    links:
+      - {type: caused-by-sec-uca, target: SUCA-001}
+      - {type: leads-to-sec-hazard, target: SH-005}
+
+  # 4. links in the pull request
+  - id: SUCA-002
+    type: sec-uca
+    title: classify reports classes as false by a config the pull request put in place
+    status: draft
+    fields:
+      uca-type: providing
+      context: The change replaces the config, and sieve does not recognise that as a config change.
+      adversarial-causation: >
+        The author turns the config into a link to a file of their own. The
+        change set names the link, sieve compares it with the target's name.
+      attacker-type: external-network
+    links:
+      - {type: issued-by, target: C-001}
+      - {type: leads-to-sec-hazard, target: SH-003}
+
+  - id: SS-002
+    type: sec-scenario
+    title: The config becomes a link and every gated job is skipped
+    status: draft
+    description: >
+      Chain: a pull request turns sieve.toml into a link; sieve derives the
+      config's name from the link's target; the rule that a config change
+      selects everything looks for that name and finds no match; the new config
+      lists the changed files as inert (SH-003); every class is false; the
+      jobs are skipped and the pull request can merge with nothing verified.
+      Held by: a config that is a link is refused with exit 2, so the gated
+      jobs run. Tests: a_config_replaced_by_a_link_never_skips_a_job,
+      a_config_in_a_linked_directory_is_refused and
+      the_config_name_counts_in_any_case in tests/links.rs.
+    fields:
+      scenario-type: adversarial-control-algorithm
+      attack-vector: network
+      attacker-type: external-network
+      cia-impact: [integrity]
+      causal-factors:
+        - the name in the change set and the name sieve protects can differ
+        - the config judges the change that contains it
+    links:
+      - {type: caused-by-sec-uca, target: SUCA-002}
+      - {type: leads-to-sec-hazard, target: SH-003}
+
+  - id: SUCA-003
+    type: sec-uca
+    title: sieve prints a line of a file outside the repository
+    status: draft
+    fields:
+      uca-type: providing
+      context: A file sieve expects in the repository is a link to somewhere else on the runner.
+      adversarial-causation: >
+        The author links the config, the required-contexts file or a manifest
+        to a file on the runner that may hold credentials, and sieve quotes the
+        line it cannot parse.
+      attacker-type: external-network
+    links:
+      - {type: issued-by, target: C-001}
+      - {type: leads-to-sec-hazard, target: SH-006}
+
+  - id: SS-003
+    type: sec-scenario
+    title: An error message quotes a file the pull request linked to
+    status: draft
+    description: >
+      Chain: a pull request adds a link to a file outside the repository or in
+      .git; sieve opens it as its own input; parsing fails and the message
+      quotes the line, or a list of contexts is printed (SH-006); the line is
+      in a log others can read. The filter for workflow commands does not
+      help, and by replacing characters it can keep the runner from masking a
+      known secret.
+      Held by: one function reads repository files and refuses such a link.
+      Tests: a_link_out_of_the_repository_prints_nothing_of_its_target and
+      a_manifest_or_source_linked_outside_makes_its_class_run in
+      tests/links.rs.
+    fields:
+      scenario-type: adversarial-process-interaction
+      attack-vector: network
+      attacker-type: external-network
+      cia-impact: [confidentiality]
+      causal-factors:
+        - links are followed by default
+        - error messages quote their input
+    links:
+      - {type: caused-by-sec-uca, target: SUCA-003}
+      - {type: leads-to-sec-hazard, target: SH-006}
+
+  # 5. a check that passes when it should refuse
+  - id: UCA-003
+    type: uca
+    title: A sieve check reports PASS although it could not tell or found a gap
+    status: draft
+    fields:
+      uca-type: providing
+      control-action: PASS of check-workflows, equivalence, check-graph, observe or review
+      context: >
+        The workflow, old detector, dep-info file or verdict is in a form the
+        check does not read, or does not cover what it was asked.
+      rationale: The wrong setup merges, and later pull requests skip a job because of it.
+    links:
+      - {type: issued-by, target: C-001}
+      - {type: leads-to-hazard, target: H-004}
+
+  - id: LS-005
+    type: loss-scenario
+    title: A wrong gate passes because it is written in an unknown form
+    status: draft
+    description: >
+      Chain: a job builds another class's package (cargo --locked test -p b, a
+      continued line, a matrix name), or a step condition reads a classifier
+      output through env; check-workflows does not recognise it and passes; the
+      owner relies on the green check; a change to that class skips the job
+      (H-004). The other checks had the same flaw: True read as
+      false by equivalence hid a narrowing, an empty dep-info file gave 0 of 0
+      controls, a verdict without classes counted no miss.
+      Held by: tests/false_passes.rs, tests/second_reader.rs. A cargo command
+      sieve cannot read counts as building any package. A step with if: false
+      is named in the report.
+      Not closed: a build started from a script or another tool (make, bazel),
+      a script that ends early by itself, a step that runs only for some events
+      (named in the report), and a classifier job that replaces sieve itself.
+      The run of the job in the copy of sieve unread --copy covers the first.
+    fields:
+      scenario-type: inadequate-control-algorithm
+      causal-factors:
+        - an unknown form counts as harmless
+        - an empty comparison counts as a pass
+    links:
+      - {type: caused-by-uca, target: UCA-003}
+      - {type: leads-to-hazard, target: H-004}
+
+  - id: LS-006
+    type: loss-scenario
+    title: A merge queue group loses the failure of an earlier entry
+    status: draft
+    description: >
+      Chain: a repository sets merge_group.classify and the queue's grouping
+      strategy is HEADGREEN; entry 1 breaks a job and fails; entry 2 is compared
+      with entry 1, touches nothing the job reads and skips it; its run is
+      green; GitHub merges both because the last entry is green (H-001).
+      Held by: classify is off unless the config asks for it; docs/reference.md
+      requires ALLGREEN. On 2026-12-24 the kiln, relay and rivet queues were
+      ALLGREEN.
+      Not closed: sieve cannot read the repository setting, so nothing here
+      fails when it is changed.
+    fields:
+      scenario-type: inadequate-process-model
+      process-model-flaw: A green last entry is taken for a green group.
+    links:
+      - {type: caused-by-uca, target: UCA-001}
+      - {type: leads-to-hazard, target: H-001}
+
+  - id: CC-003
+    type: controller-constraint
+    title: A check must pass only what it has read and compared
+    status: draft
+    fields:
+      constraint: >
+        A value that cannot be read, an empty comparison and a form the check
+        does not know are findings, never a pass.
+    links:
+      - {type: constrains-controller, target: C-001}
+      - {type: inverts-uca, target: UCA-003}
+      - {type: prevents, target: H-004}

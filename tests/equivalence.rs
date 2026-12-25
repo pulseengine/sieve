@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_sieve");
+/// The classes of the JSON's `report` as output lines; the outputs all say run (REQ-051).
+const REPORT: &str = r#"sed -nE '/"report"/,/\}/s/^ *"([a-z0-9]+)": (true|false),?$/\1=\2/p'"#;
 
 fn git(d: &Path, args: &[&str]) {
     let o = Command::new("git")
@@ -61,7 +63,7 @@ fn cfg(d: &Path) -> PathBuf {
     ));
     fs::write(
         &c,
-        "[class.a]\nhand = [\"a/\"]\n[class.b]\nhand = [\"b/\"]\n",
+        "[class.a]\nhand = [\"a/\"]\nnot_read = [\"b/\", \"README.md\"]\n[class.b]\nhand = [\"b/\"]\nnot_read = [\"a/\", \"README.md\"]\n",
     )
     .unwrap();
     c
@@ -104,12 +106,12 @@ fn run(d: &Path, cfg: &Path, old: &Path, extra: &[&str]) -> (Option<i32>, serde_
 fn sieve_against_itself_is_identical() {
     let d = history("self");
     let c = cfg(&d);
-    // The old detector is sieve itself, in its github-output mode.
+    // The old detector is sieve itself, through the report in its JSON.
     let old = script(
         &d,
         "self.sh",
         &format!(
-            "exec {BIN} classify --config {} --format github-output",
+            "{BIN} classify --config {} | {REPORT} >> \"$GITHUB_OUTPUT\"",
             c.display()
         ),
     );
@@ -240,7 +242,7 @@ fn an_empty_commit_is_listed_as_skipped_and_an_unknown_class_is_a_usage_error() 
         &d,
         "self.sh",
         &format!(
-            "exec {BIN} classify --config {} --format github-output",
+            "{BIN} classify --config {} | {REPORT} >> \"$GITHUB_OUTPUT\"",
             c.display()
         ),
     );
@@ -309,7 +311,7 @@ fn inert_paths_do_not_block_a_prefix_acceptance_but_cannot_satisfy_it_alone() {
     let c = d.parent().unwrap().join("accept-prefix-inert.sieve.toml");
     fs::write(
         &c,
-        "[inert]\nprefixes = [\"art/\"]\n[class.a]\nhand = [\"a/\"]\n[class.b]\nhand = [\"b/\"]\n",
+        "[inert]\nprefixes = [\"art/\"]\n[class.a]\nhand = [\"a/\"]\nnot_read = [\"b/\", \"README.md\"]\n[class.b]\nhand = [\"b/\"]\nnot_read = [\"a/\", \"README.md\"]\n",
     )
     .unwrap();
     let old = script(&d, "code.sh", "echo 'code=true' >> \"$GITHUB_OUTPUT\"");

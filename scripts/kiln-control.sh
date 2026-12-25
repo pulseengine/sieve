@@ -17,7 +17,7 @@ trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/a/src"
 printf '[package]\nname = "a"\nversion = "0.1.0"\n' > "$t/a/Cargo.toml"
 printf 'pub fn a() {}\n' > "$t/a/src/lib.rs"
-printf '[class.a]\ncargo = ["a/Cargo.toml"]\n[class.b]\nhand = ["b/"]\n' > "$t/sieve.toml"
+printf '[class.a]\ncargo = ["a/Cargo.toml"]\n[class.b]\nhand = ["b/"]\nnot_read = ["a/"]\n' > "$t/sieve.toml"
 cd "$t"
 s=$(date +%s)
 rc=0; "$here/kiln-as-wasmtime.sh" run --dir "$t::." "$FUSED" classify --config sieve.toml --paths a/src/lib.rs > kiln.json 2> kiln.err || rc=$?

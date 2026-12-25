@@ -37,7 +37,7 @@ fn tree(name: &str, lean_cargo: bool, lean_run: &str) -> PathBuf {
     fs::write(
         d.join("sieve.toml"),
         format!(
-            "[class.rust]\ncargo = [\"spar/Cargo.toml\"]\n[class.lean]\nhand = [\"lean/\"]\n{extra}\
+            "[class.rust]\ncargo = [\"spar/Cargo.toml\"]\n[class.lean]\nnot_read = [\"spar/\"]\nhand = [\"lean/\"]\n{extra}\
              [workflows]\nrequired_contexts = \".github/required-contexts.txt\"\n\
              [workflows.job_outputs]\n\"Lean\" = [\"lean\"]\n"
         ),
@@ -105,7 +105,7 @@ fn a_job_that_builds_another_class_package_must_claim_it() {
 fn what_cannot_be_resolved_fails_closed() {
     let c = codes(&tree("unknown", true, "cargo build -p ghost"));
     assert_eq!(c, vec!["cross-class-unresolved".to_string()], "{c:?}");
-    let c = codes(&tree("expr", true, "cargo build -p ${{ matrix.crate }}"));
+    let c = codes(&tree("expr", false, "cargo build -p ${{ matrix.crate }}"));
     assert_eq!(c, vec!["cross-class-not-literal".to_string()], "{c:?}");
     let c = codes(&tree(
         "escape",
@@ -141,7 +141,7 @@ fn closure_tree(name: &str, lean_class: &str, lean_run: &str) -> PathBuf {
     fs::write(
         d.join("sieve.toml"),
         format!(
-            "[class.rust]\ncargo = [\"spar/Cargo.toml\"]\n[class.lean]\n{lean_class}\
+            "[class.rust]\ncargo = [\"spar/Cargo.toml\"]\n[class.lean]\nnot_read = [\"spar/\", \"fixtures/\", \"tool/\"]\n{lean_class}\
              [workflows]\nrequired_contexts = \".github/required-contexts.txt\"\n\
              [workflows.job_outputs]\n\"Lean\" = [\"lean\"]\n"
         ),

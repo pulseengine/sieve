@@ -39,7 +39,10 @@ fn selects_a(d: &PathBuf, path: &str) -> (bool, bool) {
         String::from_utf8_lossy(&o.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    (v["run_all"] == true, v["classes"]["a"] == true)
+    (
+        v["report"]["run_all"] == true,
+        v["report"]["classes"]["a"] == true,
+    )
 }
 
 fn assert_selects_a(d: &PathBuf, path: &str) {

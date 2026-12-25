@@ -13,8 +13,11 @@ mod log;
 mod observe;
 mod repo;
 mod review;
-mod runscan;
+mod run;
+mod snapshot;
+mod unread;
 mod workflows;
+mod yaml;
 
 use classify::Verdict;
 use config::Config;
@@ -34,6 +37,8 @@ pub const OBSERVE_SCHEMA: &str = "sieve.observe.v1";
 
 const USAGE: &str = "\
 sieve: which heavy CI jobs does a change touch? When unsure, everything runs.
+This version skips nothing: every output says run, and only the JSON's `report`
+holds what sieve would have selected.
 
 USAGE:
   sieve classify --config <sieve.toml> [--root <dir>]
@@ -49,6 +54,7 @@ USAGE:
                     [--ref <rev> (origin/main)] [--commits <n> (400)]
                     [--map <old-output>=<class>]... [--accept-narrowing <class>[:<prefix>]]...
                     [--format json|text]
+  sieve unread --config <sieve.toml> --class <name>... [--root <dir>] [--copy <new dir>]
   sieve observe --config <sieve.toml> --verdict <classify.json> --results <jobs.json> [--costs <costs.json>]
                 [--format json|text]
   sieve review --base <sha> [--head <sha>] [--root <dir>] [--format json|text]
@@ -81,7 +87,7 @@ config error. Every failure selects everything; nothing selects nothing.
   before any output; if it cannot be written, nothing is written and exit 2.
 check-graph: exit 0 pass, 1 a control failed, 2 usage, 3 refused.
   controls: graph-inputs, cargo-metadata, true-inputs, no-job, inert-overlap,
-            fail-open, bazel-srcs, bazel-snapshot, depinfo
+            not-read, fail-open, bazel-srcs, bazel-snapshot, depinfo
 check-workflows: exit 0 pass, 1 a gate failed, 2 usage, 3 refused (an input is
 missing). For every required context (default .github/required-contexts.txt, or
 [workflows] required_contexts): (a) its workflow triggers on pull_request with no
@@ -93,12 +99,18 @@ equivalence: the switch-over gate. For each of the last N first-parent
   commits of --ref, runs the old detector with GATE_PROBE_FILES=<its diff>
   and GITHUB_OUTPUT=<file>, classifies the same paths with sieve, and
   compares class by class. Exit 0 none narrower and no error, 1 a narrowing
-  or an uncompared commit, 2 usage, 3 refused (nothing compared).
+  or an uncompared commit, 2 usage, 3 refused (nothing compared, or a class
+  the old detector never answered for: give it one with --map).
   --map may repeat an old output to map it to several classes.
   --accept-narrowing <class> declares that class's narrowing intended: it is
   listed (ACCEPTED-NARROWER) but does not fail the gate. <class>:<prefix>
   accepts it only on a commit whose every changed non-inert path starts
   with <prefix> (and that changed at least one non-inert path).
+unread: the tracked files whose change skips a job that reads the given
+  classes. --copy writes HEAD without them to a new folder; run the job there.
+  If it fails, a not_read or [inert] entry is wrong. Nothing is removed from
+  the repository itself. Exit 0, 2 usage, 3 refused (uncommitted changes, the
+  folder exists or is inside a repository).
 observe: the observed-miss counter. Given sieve's verdict for a commit and the
   job conclusions of a run where every job ran ([{name, conclusion}] or the
   API's {jobs: [...]}), lists each job that failed while all its classes
@@ -140,6 +152,8 @@ struct Args {
     activity: Option<String>,
     rulesets: Option<String>,
     owner: Option<String>,
+    classes: Vec<String>,
+    copy: Option<PathBuf>,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -176,6 +190,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         activity: None,
         rulesets: None,
         owner: None,
+        classes: vec![],
+        copy: None,
     };
     while let Some(flag) = it.next() {
         let mut val = |name: &str| it.next().cloned().ok_or(format!("{name} needs a value"));
@@ -189,6 +205,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--format" => a.format = Some(val("--format")?),
             "--control" => a.controls.push(val("--control")?),
             "--depinfo" => a.depinfo.push(val("--depinfo")?),
+            "--class" => a.classes.push(val("--class")?),
+            "--copy" => a.copy = Some(val("--copy")?.into()),
             "--explain" => a.explain = true,
             "--print-rules" => a.print_rules = true,
             "--pr" => a.pr = Some(val("--pr")?),
@@ -224,8 +242,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 
 fn version() -> String {
     format!(
-        "sieve {}\nschemas: {CLASSIFY_SCHEMA} {GRAPH_SCHEMA} {CHECK_SCHEMA} {WORKFLOWS_SCHEMA} {EQUIVALENCE_SCHEMA} {OBSERVE_SCHEMA} {CONFIG_SCHEMA}",
-        env!("CARGO_PKG_VERSION")
+        "sieve {}\nschemas: {CLASSIFY_SCHEMA} {GRAPH_SCHEMA} {CHECK_SCHEMA} {WORKFLOWS_SCHEMA} {EQUIVALENCE_SCHEMA} {OBSERVE_SCHEMA} {CONFIG_SCHEMA} {} sieve.costs.v1",
+        env!("CARGO_PKG_VERSION"),
+        review::SCHEMA
     )
 }
 
@@ -240,6 +259,7 @@ pub(crate) fn usage_error(msg: &str) -> ExitCode {
 /// must allow it: wasmtime `-S cli-exit-with-code=y`), so the component exits
 /// with the native binary's codes.
 fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(log::crash));
     let code = run();
     #[cfg(target_os = "wasi")]
     for n in 1..=3u8 {
@@ -253,7 +273,18 @@ fn main() -> ExitCode {
 }
 
 fn run() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(a) => argv.push(a),
+            Err(a) => {
+                return usage_error(&format!(
+                    "argument is not valid UTF-8: {}",
+                    a.to_string_lossy()
+                ))
+            }
+        }
+    }
     match argv.first().map(String::as_str) {
         None | Some("--help") | Some("-h") | Some("help") => {
             print!("{USAGE}");
@@ -276,6 +307,7 @@ fn run() -> ExitCode {
         "check-workflows",
         "equivalence",
         "observe",
+        "unread",
         "review",
         "review-gate",
     ]
@@ -322,26 +354,18 @@ fn run() -> ExitCode {
     if cfg_arg.ends_with(".toml") {
         let yaml = config::other_format(&cfg_arg);
         let yaml_path = PathBuf::from(config::other_format(&cfg_path.to_string_lossy()));
-        if yaml_path.is_file() {
+        // a link counts: it is refused below, not passed over
+        if yaml_path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
             log::err!("sieve: note: reading {yaml}; {cfg_arg} is ignored while {yaml} exists");
             cfg_arg = yaml;
             cfg_path = yaml_path;
         }
     }
-    let cfg_text = match std::fs::read_to_string(&cfg_path) {
+    let cfg_text = match repo::read_unlinked(&root, &cfg_path) {
         Ok(t) => t,
         Err(e) => return usage_error(&format!("{}: {e}", cfg_path.display())),
     };
-    let rel_cfg = cfg_path
-        .canonicalize()
-        .ok()
-        .zip(root.canonicalize().ok())
-        .and_then(|(c, r)| {
-            c.strip_prefix(&r)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        })
-        .unwrap_or(cfg_arg.clone());
+    let rel_cfg = repo::below(&root, &cfg_path).unwrap_or(cfg_arg.clone());
     let cfg = match config::parse(&cfg_text, &rel_cfg) {
         Ok(c) => c,
         Err(e) => return usage_error(&format!("invalid config: {e}")),
@@ -349,6 +373,7 @@ fn run() -> ExitCode {
     match a.cmd.as_str() {
         "classify" => cmd_classify(&a, root, &cfg),
         "graph" => cmd_graph(&a, root, &cfg),
+        "unread" => unread::cmd(root, &cfg, &a.classes, a.copy.as_deref()),
         "check-graph" => {
             check::cmd_check_graph(&a.controls, &a.depinfo, a.format.as_deref(), root, &cfg)
         }
@@ -433,7 +458,6 @@ fn run() -> ExitCode {
 fn read_lines(path: &str) -> std::io::Result<Vec<String>> {
     Ok(std::fs::read_to_string(path)?
         .lines()
-        .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect())
@@ -462,6 +486,9 @@ fn cmd_classify(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
     if probe.is_some() && explicit {
         return usage_error("GATE_PROBE_FILES and --paths/--paths-file are exclusive");
     }
+    if probe.is_some() && a.base.is_some() {
+        return usage_error("GATE_PROBE_FILES and --base are exclusive");
+    }
     if a.head.is_some() && a.base.is_none() {
         return usage_error("--head needs --base");
     }
@@ -479,6 +506,8 @@ fn cmd_classify(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
             let repo = Repo {
                 root: root.clone(),
                 git: false,
+                commit: None,
+                names: None,
             };
             return match read_lines(pf) {
                 Ok(p) => classify::classify_paths(&repo, cfg, &p),
@@ -489,6 +518,8 @@ fn cmd_classify(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
             let repo = Repo {
                 root: root.clone(),
                 git: false,
+                commit: None,
+                names: None,
             };
             let ev = a.event.as_deref().unwrap_or("pull_request");
             if ev != "pull_request" && !(ev == "merge_group" && cfg.merge_group_classify) {
@@ -500,13 +531,22 @@ fn cmd_classify(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
         classify::git_mode(
             &root,
             cfg,
+            a.config.as_deref().unwrap_or_default(),
             a.event.as_deref(),
             a.base.as_deref(),
             a.head.as_deref(),
         )
     }));
     let v = match result {
-        Ok(v) => v,
+        Ok(mut v) => {
+            if probe.is_some() || explicit {
+                let why =
+                    "a path list is for tests: this result proves nothing about a pull request";
+                v.notes.push(why.into());
+                v.compared = "paths";
+            }
+            v
+        }
         Err(p) => {
             let msg = p
                 .downcast_ref::<String>()
@@ -526,7 +566,7 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
         if v.run_all {
             format!("run_all ({reason})")
         } else {
-            "classified".into()
+            format!("run_all ({NO_SKIP}); classified for the report only")
         }
     );
     for n in &v.notes {
@@ -569,8 +609,11 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
         }
     }
     if format == "github-output" {
-        let mut lines = vec![format!("run_all={}", v.run_all)];
-        lines.extend(v.classes.iter().map(|(c, b)| format!("{c}={b}")));
+        let mut lines = vec![
+            "run_all=true".to_string(),
+            format!("compared={}", v.compared),
+        ];
+        lines.extend(v.classes.keys().map(|c| format!("{c}=true")));
         let body = lines.join("\n") + "\n";
         if let Some(w) = &warning {
             println!("{w}");
@@ -605,13 +648,21 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
     ExitCode::SUCCESS
 }
 
-/// The `sieve.classify.v1` verdict document.
+/// Why everything runs when the classifier itself found no reason (REQ-051).
+const NO_SKIP: &str = "this version of sieve skips nothing";
+
+/// The `sieve.classify.v1` verdict document. Every value a workflow could gate a
+/// job on says run (REQ-051); what the classifier selected is only in `report`.
 fn verdict_json(v: &Verdict, explain: bool) -> serde_json::Value {
+    let all: std::collections::BTreeMap<&String, bool> =
+        v.classes.keys().map(|c| (c, true)).collect();
     let mut out = json!({
         "schema": CLASSIFY_SCHEMA,
-        "run_all": v.run_all,
-        "reason": v.reason,
-        "classes": v.classes,
+        "run_all": true,
+        "compared": v.compared,
+        "reason": v.reason.as_deref().unwrap_or(NO_SKIP),
+        "classes": all,
+        "report": {"run_all": v.run_all, "reason": v.reason, "classes": v.classes},
         "unknown_paths": v.unknown_paths,
         "inputs_hash": v.inputs_hash,
         "unresolved": v.unresolved,
@@ -659,8 +710,7 @@ fn write_record(path: &str, doc: &serde_json::Value) -> Result<(), String> {
             }
         }
     }
-    let body = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())? + "\n";
-    std::fs::write(path, body).map_err(|e| e.to_string())
+    std::fs::write(path, log::json(doc) + "\n").map_err(|e| e.to_string())
 }
 
 fn cmd_graph(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
@@ -669,7 +719,12 @@ fn cmd_graph(a: &Args, root: PathBuf, cfg: &Config) -> ExitCode {
             return usage_error(&format!("unknown --format `{f}`"));
         }
     }
-    let repo = Repo { root, git: false };
+    let repo = Repo {
+        root,
+        git: false,
+        commit: None,
+        names: None,
+    };
     match graph::derive(&repo, cfg) {
         Ok(g) => {
             let classes: serde_json::Map<String, serde_json::Value> = g

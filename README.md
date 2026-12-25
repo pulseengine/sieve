@@ -1,7 +1,10 @@
 # sieve
 
-sieve decides, per pull request, which heavy CI jobs a change can affect, so a
-repository runs only those. When it is unsure, every job runs.
+sieve works out, per pull request, which heavy CI jobs a change can affect.
+
+**From v0.6.0 on it never says skip.** Earlier versions could skip
+a job although the change affected it. What sieve would have selected is in the
+JSON output under `report`, for reading only ([why](docs/reference.md#this-version-never-says-skip)).
 
 ## Vision
 
@@ -13,11 +16,16 @@ outside it.
 
 ## Why use it
 
+These points describe the calculation behind `report`; no job is skipped by it.
+
 - **It fails open.** An unknown path, a CI or toolchain file, a failed diff, an
-  input it cannot resolve or any internal error makes every job run. The
+  input it cannot resolve or any internal error selects every job. The
   [corpus](tests/corpus/) of 74 cases runs on every CI run against the native
   binary, requiring the exact expected set in both directions ([what runs everything](docs/reference.md#what-runs-everything)).
-- **Class inputs come from the build graph.** sieve follows Cargo manifests,
+- **A class is left out only for files it says it doesn't read.** The
+  `not_read` list is yours, and `sieve unread --copy` makes a copy without those
+  files, where the job can show it ([when a class is skipped](docs/reference.md#when-a-class-is-skipped)).
+- **The build graph checks the config.** sieve follows Cargo manifests,
   path dependencies, `include!`, `build.rs`, WIT, Zephyr modules and literal
   Bazel sources. `sieve check-graph` checks the config against the real tree
   and fails when a claimed directory moves or a manifest is gone ([config](docs/reference.md#sievetoml)).
@@ -34,7 +42,7 @@ Install a signed release (Linux x86_64 and aarch64 musl, macOS arm64; a WASI
 component is attached too):
 
 ```sh
-V=v0.5.0 T=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin
+V=v0.6.0 T=x86_64-unknown-linux-musl   # or aarch64-unknown-linux-musl, aarch64-apple-darwin
 gh release download $V -R pulseengine/sieve -p "sieve-$V-$T.tar.gz" -p 'SHA256SUMS.txt*'
 cosign verify-blob --bundle SHA256SUMS.txt.cosign.bundle \
   --certificate-identity-regexp '^https://github.com/pulseengine/sieve/.github/workflows/release.yml@refs/tags/v.*$' \
@@ -46,7 +54,7 @@ Then, in a Rust repository:
 
 ```sh
 printf 'schema = "sieve.config.v1"\n\n[class.rust]\ncargo = ["Cargo.toml"]\n' > sieve.toml
-./sieve classify --config sieve.toml --paths src/main.rs --explain   # rust=true, and why
+./sieve classify --config sieve.toml --paths src/main.rs --explain   # the report, and why
 ./sieve check-graph --config sieve.toml                              # controls on the real tree
 ```
 

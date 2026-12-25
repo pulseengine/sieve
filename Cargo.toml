@@ -1,6 +1,6 @@
 [package]
 name = "sieve"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Shared CI path classifier: which heavy CI jobs a change touches; unsure means everything runs"
@@ -17,6 +17,10 @@ sha2 = "0.11"
 toml = "1.2"
 # rivet's own YAML (owner: a git dependency until upstream rowan is sound)
 rivet-yaml = { git = "https://github.com/pulseengine/rivet", rev = "5072986f55c3457b27c7f8a4afd79a952fb0ab58" } # tag v0.43.0
+
+[target.'cfg(unix)'.dependencies]
+# ends a process group; already in the tree through gix
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
 [profile.release]
 lto = true

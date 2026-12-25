@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone)]
 pub struct Verdict {
     pub run_all: bool,
+    /// What was looked at: `commits`, `paths` (a list, for tests), or `nothing`
+    /// when everything runs without a look.
+    pub compared: &'static str,
     pub reason: Option<String>,
     pub classes: BTreeMap<String, bool>,
     pub unknown_paths: Vec<String>,
@@ -29,6 +32,7 @@ impl Verdict {
         let reason = reason.into();
         Verdict {
             run_all: true,
+            compared: "nothing",
             warn: reason.starts_with("internal:"),
             reason: Some(reason),
             classes: cfg.classes.iter().map(|c| (c.name.clone(), true)).collect(),
@@ -42,34 +46,32 @@ impl Verdict {
 }
 
 pub fn is_run_all(cfg: &Config, p: &str) -> bool {
-    run_all_except(cfg, p, None, None)
+    run_all_except(cfg, p, None)
 }
 
-/// Whether `p` is a run-all path for a reason other than the run-all prefix
-/// `skip_prefix` or basename `skip_base` (REQ-030 narrows only `.github/`,
-/// REQ-027 only `Cargo.lock`). An entry the adopter wrote is never skipped.
-fn run_all_except(
-    cfg: &Config,
-    p: &str,
-    skip_prefix: Option<&str>,
-    skip_base: Option<&str>,
-) -> bool {
-    let base = basename(p);
-    cfg.run_all_prefixes
-        .iter()
-        .filter(|x| Some(x.as_str()) != skip_prefix || cfg.adopter_run_all_prefixes.contains(x))
-        .any(|x| p.starts_with(x.as_str()))
-        || cfg.run_all_files.iter().any(|x| x == p)
+/// Whether `p` is a run-all path for a reason other than the run-all basename
+/// `skip_base` (REQ-027 narrows only `Cargo.lock`). An entry the adopter wrote is
+/// never skipped. In any case: a macOS runner reads `Sieve.yaml` as `sieve.yaml`.
+fn run_all_except(cfg: &Config, p: &str, skip_base: Option<&str>) -> bool {
+    let low = |s: &str| s.to_ascii_lowercase();
+    let (p, own) = (low(p), &cfg.adopter_run_all_basenames);
+    let base = basename(&p);
+    // a link or submodule of that name replaces everything below it
+    let prefix =
+        |x: &String| p.starts_with(&low(x)) || x.strip_suffix('/').map(low) == Some(p.clone());
+    cfg.run_all_prefixes.iter().any(prefix)
+        || cfg.run_all_files.iter().any(|x| low(x) == p)
         || cfg
             .run_all_basenames
             .iter()
-            .filter(|x| Some(x.as_str()) != skip_base || cfg.adopter_run_all_basenames.contains(x))
-            .any(|x| x == base)
-        || cfg.run_all_suffixes.iter().any(|x| p.ends_with(x.as_str()))
+            .filter(|x| Some(x.as_str()) != skip_base || own.contains(x))
+            .any(|x| low(x) == base)
+        || crate::config::RUN_ALL_STEMS
+            .iter()
+            .any(|x| base.starts_with(&low(x)))
+        || cfg.run_all_suffixes.iter().any(|x| p.ends_with(&low(x)))
         || p.split('/')
-            .rev()
-            .skip(1)
-            .any(|c| cfg.run_all_dirs.iter().any(|d| d == c))
+            .any(|c| cfg.run_all_dirs.iter().any(|d| low(d) == c))
 }
 
 pub fn is_inert(cfg: &Config, p: &str) -> bool {
@@ -77,9 +79,28 @@ pub fn is_inert(cfg: &Config, p: &str) -> bool {
         || cfg.inert_files.iter().any(|x| x == p)
 }
 
+/// Whether the head has no file `p`, in this spelling where the index says so.
+fn gone(repo: &Repo, tracked: Option<&BTreeSet<String>>, p: &str) -> bool {
+    std::fs::symlink_metadata(repo.path(p)).is_err()
+        || match tracked {
+            Some(t) => !t.contains(p),
+            None => !listed(repo, p),
+        }
+}
+
+/// Whether the folders on the way list every part of `p` in this spelling.
+fn listed(repo: &Repo, p: &str) -> bool {
+    let ends = p.match_indices('/').map(|(i, _)| i).chain([p.len()]);
+    ends.map(|i| &p[..i]).all(|q| {
+        repo.list(dirname(q))
+            .iter()
+            .any(|e| e.file_name().to_str() == Some(basename(q)))
+    })
+}
+
 fn docs_candidate(p: &str) -> bool {
     let b = basename(p);
-    p.ends_with(".md") || b == "LICENSE" || b.starts_with("LICENSE-")
+    p.ends_with(".md") || b.starts_with("LICENSE")
 }
 
 /// Which docs basenames some tracked non-markdown file names. One pass over
@@ -100,7 +121,7 @@ pub fn docs_named(
         if f.ends_with(".md") || f == cfg.path || cfg.docs_namer_exclude.contains(&f) {
             continue;
         }
-        match std::fs::read(repo.path(&f)) {
+        match repo.bytes(&f) {
             Ok(bytes) => {
                 for m in ac.find_overlapping_iter(&bytes) {
                     named.insert(pats[m.pattern().as_usize()].clone());
@@ -137,161 +158,6 @@ pub fn inputs_hash(cfg: &Config, g: &Graph) -> String {
     crate::repo::hex(&h.finalize())
 }
 
-/// The base and head commits of a change set, when known (git mode and the
-/// equivalence replay); leaf-workflow scoping (REQ-030) needs both versions.
-#[derive(Debug, Clone, Copy)]
-pub struct Revs<'a> {
-    pub base: &'a str,
-    pub head: &'a str,
-}
-
-/// REQ-030: `None` when `p` is not a candidate (scoping off, not a direct
-/// child of `.github/workflows/`, or run-all for another reason); otherwise
-/// the selected classes (class -> jobs), or why it still selects everything.
-fn leaf_scope(
-    repo: &Repo,
-    cfg: &Config,
-    p: &str,
-    revs: Option<Revs>,
-) -> Option<Result<crate::workflows::LeafSelection, String>> {
-    if !cfg.workflows.scope_leaf_edits {
-        return None;
-    }
-    let name = p.strip_prefix(".github/workflows/")?;
-    if name.contains('/') || !(name.ends_with(".yml") || name.ends_with(".yaml")) {
-        return None;
-    }
-    if run_all_except(cfg, p, Some(".github/"), None) {
-        return None;
-    }
-    let Some(r) = revs else {
-        return Some(Err(
-            "leaf-workflow scoping needs the base version (git mode)".into(),
-        ));
-    };
-    Some(
-        crate::gitrepo::blob_pair(&repo.root, r.base, r.head, p)
-            // sieve#27 C: a blobless or shallow checkout loses all scoping
-            // here; say so instead of "object could not be found".
-            .map_err(|e| {
-                format!(
-                    "cannot read {p} at the merge base and head ({e}): leaf-workflow scoping \
-                     needs the history with blobs (actions/checkout with fetch-depth: 0 and no \
-                     blob filter)"
-                )
-            })
-            .and_then(|pair| match pair {
-                (_, None) => Err(format!("{p} is deleted")),
-                (b, Some(h)) => other_workflows(repo, p).and_then(|others| {
-                    crate::workflows::leaf_scope_file(cfg, p, b.as_deref(), &h, &others)
-                }),
-            }),
-    )
-}
-
-/// sieve#27 B: `Some(note)` when `p` is a file GitHub's own services read
-/// (Dependabot, code owners, funding, issue and PR templates), scoping is on,
-/// the adopter does not list it in [run_all], and no other tracked file
-/// (markdown included, the sieve config excepted) names it (security review:
-/// scripts, configs and doc includes can read it). Such a change runs no
-/// job by itself. A file that cannot be read keeps it run-all (`None`).
-fn service_file(repo: &Repo, cfg: &Config, p: &str) -> Option<String> {
-    if !cfg.workflows.scope_leaf_edits {
-        return None;
-    }
-    let needles = service_needles(p)?;
-    if run_all_except(cfg, p, Some(".github/"), None) {
-        return None;
-    }
-    // Any tracked file may read it (a script a workflow runs, a config, an
-    // mdBook include): scanned as raw bytes, case-insensitively. Skipped: the
-    // service files themselves and the sieve config (a class may claim the
-    // file by name). A file deleted in the worktree or a submodule directory
-    // is skipped, as in the docs rule; any other read error keeps it run-all.
-    for f in repo.tracked().ok()? {
-        if f == p || f == cfg.path || service_needles(&f).is_some() {
-            continue;
-        }
-        // A symlink is judged by its target path (which may name the file);
-        // only a real directory (a submodule's gitlink) is skipped.
-        let full = repo.path(&f);
-        let bytes = match std::fs::symlink_metadata(&full) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-            Ok(m) if m.file_type().is_symlink() => std::fs::read_link(&full)
-                .ok()?
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .into_bytes(),
-            Ok(m) if m.is_dir() => continue,
-            Ok(_) => std::fs::read(&full).ok()?.to_ascii_lowercase(),
-        };
-        if needles
-            .iter()
-            .any(|n| bytes.windows(n.len()).any(|w| w == n.as_bytes()))
-        {
-            return None;
-        }
-    }
-    Some(format!(
-        "{p}: read by GitHub's services and named by no other tracked file, so it runs no job"
-    ))
-}
-
-/// The names a file GitHub's services read goes by (lowercase), or `None`.
-fn service_needles(p: &str) -> Option<&'static [&'static str]> {
-    let lower = p.strip_prefix(".github/")?.to_ascii_lowercase();
-    Some(match lower.as_str() {
-        "dependabot.yml" | "dependabot.yaml" => &["dependabot.yml", "dependabot.yaml"],
-        "codeowners" => &["codeowners"],
-        "funding.yml" | "funding.yaml" => &["funding.yml", "funding.yaml"],
-        "pull_request_template.md" => &["pull_request_template"],
-        _ if lower.starts_with("issue_template/") => &["issue_template"],
-        _ if lower.starts_with("pull_request_template/") => &["pull_request_template"],
-        _ => return None,
-    })
-}
-
-/// Security review of sieve#27: a scoped .github/ edit also selects the
-/// classes of gated jobs that lint the whole repository (actionlint, yamllint,
-/// ...), since those read every workflow and service file. A workflow that
-/// cannot be read fails the scoping.
-fn select_linters(repo: &Repo, v: &mut Verdict) -> Result<(), String> {
-    let all = other_workflows(repo, "")?;
-    // local composite actions, keyed by directory, for `uses: ./path`
-    let mut actions = BTreeMap::new();
-    for f in repo.tracked()? {
-        let b = basename(&f);
-        if b == "action.yml" || b == "action.yaml" {
-            let text = repo.read(&f).map_err(|e| format!("{f} unreadable: {e}"))?;
-            actions.insert(dirname(&f).to_string(), text);
-        }
-    }
-    for c in crate::workflows::linter_classes(&all, &actions)? {
-        if let Some(sel) = v.classes.get_mut(&c) {
-            *sel = true;
-        }
-    }
-    Ok(())
-}
-
-/// The tracked workflow files other than `p` (path, text), for the
-/// `workflow_run` check of sieve#27 A. One that cannot be read fails the scoping.
-fn other_workflows(repo: &Repo, p: &str) -> Result<Vec<(String, String)>, String> {
-    let mut out = Vec::new();
-    for f in repo.tracked()? {
-        let Some(name) = f.strip_prefix(".github/workflows/") else {
-            continue;
-        };
-        if f == p || name.contains('/') || !(name.ends_with(".yml") || name.ends_with(".yaml")) {
-            continue;
-        }
-        let text = repo.read(&f).map_err(|e| format!("{f} unreadable: {e}"))?;
-        out.push((f, text));
-    }
-    Ok(out)
-}
-
 /// REQ-027: `None` when `p` is not a nested `Cargo.lock` (the root one, or a
 /// path that is run-all for another reason); `Ok` when a class's Cargo walk
 /// claims it as its workspace's lockfile; otherwise why it still selects
@@ -300,7 +166,7 @@ fn nested_lock(repo: &Repo, cfg: &Config, p: &str, g: &Graph) -> Option<Result<(
     if basename(p) != "Cargo.lock" || p == "Cargo.lock" {
         return None;
     }
-    if run_all_except(cfg, p, None, Some("Cargo.lock")) {
+    if run_all_except(cfg, p, Some("Cargo.lock")) {
         return None;
     }
     if !g
@@ -393,7 +259,7 @@ fn bazel_names(repo: &Repo, p: &str) -> Result<Option<String>, String> {
         {
             continue;
         }
-        let text = match std::fs::read(repo.path(&f)) {
+        let text = match repo.bytes(&f) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("read {f}: {e}")),
@@ -420,27 +286,13 @@ pub fn classify(
     changed: &[String],
     g: &Graph,
 ) -> Result<Verdict, String> {
-    classify_revs(repo, cfg, changed, g, None)
-}
-
-/// [`classify`] with the change set's commits, when known.
-pub fn classify_revs(
-    repo: &Repo,
-    cfg: &Config,
-    changed: &[String],
-    g: &Graph,
-    revs: Option<Revs>,
-) -> Result<Verdict, String> {
-    let changed: Vec<String> = changed
-        .iter()
-        .map(|c| c.trim().to_string())
-        .filter(|c| !c.is_empty())
-        .collect();
+    let changed: Vec<String> = changed.iter().filter(|c| !c.is_empty()).cloned().collect();
     if changed.is_empty() {
         return Ok(Verdict::all(cfg, "no changed paths"));
     }
     let mut v = Verdict {
         run_all: false,
+        compared: "nothing",
         reason: None,
         classes: cfg
             .classes
@@ -476,6 +328,22 @@ pub fn classify_revs(
         .map(|p| basename(p).to_string())
         .collect();
     let named = docs_named(repo, cfg, &candidates)?;
+    let tracked: Option<BTreeSet<String>> = match repo.git || repo.root.join(".git").exists() {
+        _ if repo.commit.is_some() => Some(repo.tracked()?.into_iter().collect()),
+        // the component cannot read the index
+        true if !cfg!(target_os = "wasi") => {
+            let t = crate::gitrepo::index_paths(&repo.root)?;
+            let lost = |p: &&String| {
+                std::fs::symlink_metadata(repo.root.join(p)).is_err() && !changed.contains(p)
+            };
+            if let Some(p) = t.iter().find(lost) {
+                let why = format!("incomplete checkout: {p} is not there");
+                return Ok(Verdict::all(cfg, why));
+            }
+            Some(t.into_iter().collect())
+        }
+        _ => None,
+    };
     let mut run_all: Option<String> = None;
     for p in &changed {
         // A control character could forge a workflow command in the log.
@@ -488,6 +356,22 @@ pub fn classify_revs(
                 format!("run-all path: {p} is not a repository-relative path")
             });
             continue;
+        }
+        // The graph is that of the head, which has nothing to follow to a
+        // file that is gone (the old name of a renamed one included).
+        // Two spellings of a name beyond ASCII can open the same file.
+        let gone = gone(repo, tracked.as_ref(), p);
+        if !is_inert(cfg, p) && (gone || !p.is_ascii()) {
+            let via = if gone { "deleted" } else { "name-not-ascii" };
+            for (c, cg) in g.iter() {
+                if cg.claims.values().any(|src| *src != "hand") {
+                    v.explain
+                        .entry(c.clone())
+                        .or_default()
+                        .push(serde_json::json!({"path": p, "claim": p, "via": via}));
+                    v.classes.insert(c.clone(), true);
+                }
+            }
         }
         if is_run_all(cfg, p) {
             if let Some(r) = nested_lock(repo, cfg, p, g) {
@@ -512,6 +396,12 @@ pub fn classify_revs(
                             }
                             v.classes.insert(c.clone(), true);
                         }
+                        let hit = |c: &str| {
+                            g.get(c).is_some_and(|cg| {
+                                cg.claims_path(p) || cg.claims.keys().any(|k| k.starts_with(&ws))
+                            })
+                        };
+                        select_unlisted(cfg, p, hit, &mut v);
                     }
                     Err(why) => {
                         run_all.get_or_insert_with(|| {
@@ -521,54 +411,9 @@ pub fn classify_revs(
                 }
                 continue;
             }
-            // sieve#27 B: a GitHub-service file no workflow or action names.
-            if let Some(note) = service_file(repo, cfg, p) {
-                v.notes.push(note);
-                if let Err(why) = select_linters(repo, &mut v) {
-                    run_all.get_or_insert_with(|| format!("run-all path: {p}: {why}"));
-                }
-                for (c, _) in g.iter().filter(|(_, cg)| cg.claims_path(p)) {
-                    v.classes.insert(c.clone(), true);
-                }
-                continue;
-            }
-            match leaf_scope(repo, cfg, p, revs) {
-                Some(Ok((sel, note))) => {
-                    if let Some(n) = note {
-                        v.notes.push(format!("leaf workflow {p}: {n}"));
-                    }
-                    if let Err(why) = select_linters(repo, &mut v) {
-                        run_all.get_or_insert_with(|| format!("run-all path: {p}: {why}"));
-                    }
-                    for (c, jobs) in sel {
-                        v.explain.entry(c.clone()).or_default().push(
-                            serde_json::json!({"path": p, "claim": "leaf workflow", "via": jobs}),
-                        );
-                        v.classes.insert(c, true);
-                    }
-                    for (c, cg) in g.iter().filter(|(_, cg)| cg.claims_path(p)) {
-                        if let Some((claim, via)) = cg.claim_of(p) {
-                            v.explain
-                                .entry(c.clone())
-                                .or_default()
-                                .push(serde_json::json!({"path": p, "claim": claim, "via": via}));
-                        }
-                        v.classes.insert(c.clone(), true);
-                    }
-                }
-                Some(Err(why)) => {
-                    run_all.get_or_insert_with(|| {
-                        format!(
-                            "run-all path: {p} is CI and not a scoped leaf-workflow edit: {why}"
-                        )
-                    });
-                }
-                None => {
-                    run_all.get_or_insert_with(|| {
-                        format!("run-all path: {p} is CI, toolchain, build-system or sieve config")
-                    });
-                }
-            }
+            run_all.get_or_insert_with(|| {
+                format!("run-all path: {p} is CI, toolchain, build-system or sieve config")
+            });
             continue;
         }
         let hits: Vec<&String> = g
@@ -576,11 +421,6 @@ pub fn classify_revs(
             .filter(|(_, cg)| cg.claims_path(p))
             .map(|(c, _)| c)
             .collect();
-        // Docs only if no class claims it: a .md inside a claimed directory can
-        // be read through include_dir!, a directory walk or a built name.
-        if hits.is_empty() && docs_candidate(p) && !named.contains(basename(p)) {
-            continue; // docs only
-        }
         for c in &hits {
             if let Some((claim, via)) = g[*c].claim_of(p) {
                 v.explain
@@ -589,6 +429,12 @@ pub fn classify_revs(
                     .push(serde_json::json!({"path": p, "claim": claim, "via": via}));
             }
             v.classes.insert((*c).clone(), true);
+        }
+        // That another class claims the path does not show that this one does
+        // not read it: its graph can miss an input. Only the class's own
+        // `not_read` list says so.
+        if !is_inert(cfg, p) {
+            select_unlisted(cfg, p, |c| hits.iter().any(|h| *h == c), &mut v);
         }
         if is_inert(cfg, p) {
             if !hits.is_empty() {
@@ -599,8 +445,25 @@ pub fn classify_revs(
             continue;
         }
         if hits.is_empty() {
+            let listed = !cfg.classes.is_empty()
+                && cfg
+                    .classes
+                    .iter()
+                    .all(|c| graph::claimed(p, c.not_read.iter()));
+            // A .md file is no safer than another: a tool that walks a folder
+            // reads it without its name standing anywhere. The search for the
+            // name can only add runs.
+            if listed && !(docs_candidate(p) && named.contains(basename(p))) {
+                continue;
+            }
             v.unknown_paths.push(p.clone());
-            run_all.get_or_insert_with(|| format!("run-all path: {p} is claimed by no class"));
+            run_all.get_or_insert_with(|| {
+                if listed {
+                    format!("run-all path: every class lists {p} in not_read, but another file names it")
+                } else {
+                    format!("run-all path: {p} is claimed by no class")
+                }
+            });
         }
     }
     if let Some(r) = run_all {
@@ -619,23 +482,27 @@ pub fn classify_revs(
     Ok(v)
 }
 
-/// Derive the graph, then classify; a graph that cannot be derived selects all.
-pub fn classify_paths(repo: &Repo, cfg: &Config, changed: &[String]) -> Verdict {
-    classify_paths_revs(repo, cfg, changed, None)
+/// Selects each class that neither claims `p` (`hit`) nor lists it in its
+/// `not_read`: nothing shows that it does not read the file.
+fn select_unlisted(cfg: &Config, p: &str, hit: impl Fn(&str) -> bool, v: &mut Verdict) {
+    for c in cfg.classes.iter().filter(|c| !hit(&c.name)) {
+        if !graph::claimed(p, c.not_read.iter()) {
+            v.explain
+                .entry(c.name.clone())
+                .or_default()
+                .push(serde_json::json!({"path": p, "claim": "not listed", "via": "not_read"}));
+            v.classes.insert(c.name.clone(), true);
+        }
+    }
 }
 
-/// [`classify_paths`] with the change set's commits, when known.
-pub fn classify_paths_revs(
-    repo: &Repo,
-    cfg: &Config,
-    changed: &[String],
-    revs: Option<Revs>,
-) -> Verdict {
+/// Derive the graph, then classify; a graph that cannot be derived selects all.
+pub fn classify_paths(repo: &Repo, cfg: &Config, changed: &[String]) -> Verdict {
     if changed.iter().all(|c| c.trim().is_empty()) {
         return Verdict::all(cfg, "no changed paths");
     }
     match graph::derive(repo, cfg) {
-        Ok(g) => classify_revs(repo, cfg, changed, &g, revs)
+        Ok(g) => classify(repo, cfg, changed, &g)
             .unwrap_or_else(|e| Verdict::all(cfg, format!("internal: {e}"))),
         Err(e) => Verdict::all(
             cfg,
@@ -651,57 +518,93 @@ pub fn classify_paths_revs(
 /// (another event, no base, a failed or empty diff) selects everything.
 pub fn git_mode(
     root: &std::path::Path,
-    cfg: &Config,
+    disk: &Config,
+    cfg_arg: &str,
     event: Option<&str>,
     base: Option<&str>,
     head: Option<&str>,
 ) -> Verdict {
-    let repo = Repo {
-        root: root.to_path_buf(),
-        git: true,
-    };
     let ev = event.unwrap_or("");
+    let head = head.unwrap_or("HEAD");
+    // The classes and all rules are those of the head commit. The file on disk
+    // names the classes only where everything runs because the commit's cannot
+    // be read.
+    let commit = if cfg!(target_os = "wasi") {
+        Err("not read".to_string())
+    } else {
+        crate::snapshot::Head::open(root, head)
+            .map_err(|e| format!("cannot read the commit {head}: {e}"))
+            .and_then(|h| match committed(&h, cfg_arg) {
+                Ok(c) => Ok((h, c)),
+                Err(e) => Err(format!("the config in the commit {head}: {e}")),
+            })
+    };
+    let cfg = commit.as_ref().map_or(disk, |(_, c)| c).clone();
     // REQ-041: a merge_group run is classified like a pull request only when
     // the config opts in; its base is merge_group.base_sha, its head HEAD.
     if ev != "pull_request" && !(ev == "merge_group" && cfg.merge_group_classify) {
-        return Verdict::all(
-            cfg,
-            format!(
-                "event {} is not pull_request{}",
-                if ev.is_empty() { "<none>" } else { ev },
-                if ev == "merge_group" {
-                    " (merge_group.classify is off)"
-                } else {
-                    ""
-                }
-            ),
-        );
+        let what = if ev.is_empty() { "<none>" } else { ev };
+        let why = match ev {
+            "merge_group" => " (merge_group.classify is off)",
+            _ => "",
+        };
+        return Verdict::all(&cfg, format!("event {what} is not pull_request{why}"));
     }
     let base = base.unwrap_or("").trim();
     if base.is_empty() {
-        return Verdict::all(cfg, "no base sha");
+        return Verdict::all(&cfg, "no base sha");
     }
-    let head = head.unwrap_or("HEAD");
     // gix reads loose objects and packs through mmap, which WASI lacks: fail
     // open with the reason on stdout (plant's controls read it), instead of
     // failing deep inside gix (REQ-031).
     if cfg!(target_os = "wasi") {
         return Verdict::all(
-            cfg,
+            &cfg,
             "git mode is unsupported in the WASI component (gix reads objects through mmap); pass the changed paths with --paths or --paths-file",
         );
     }
-    // A rename is a delete plus an add, and both are classified (gix, in-process).
-    match crate::gitrepo::diff_names(root, base, head) {
-        Err(e) => Verdict::all(cfg, format!("git diff failed against {base}: {e}")),
-        Ok(paths) => {
-            if paths.is_empty() {
-                Verdict::all(cfg, "empty diff")
-            } else {
-                classify_paths_revs(&repo, cfg, &paths, Some(Revs { base, head }))
-            }
-        }
+    let snap = match commit {
+        Ok((h, _)) => h
+            .against(base)
+            .map_err(|e| format!("cannot compare {base} with {head}: {e}")),
+        Err(e) => Err(e),
+    };
+    let snap = match snap {
+        Ok(s) => s,
+        Err(e) => return Verdict::all(&cfg, e),
+    };
+    let mut v = if snap.changed.is_empty() {
+        Verdict::all(&cfg, "empty diff")
+    } else {
+        let repo = Repo {
+            root: snap.root.clone(),
+            git: false,
+            commit: Some(snap.tree.clone()),
+            names: None,
+        };
+        classify_paths(&repo, &cfg, &snap.changed)
+    };
+    v.compared = "commits";
+    v
+}
+
+/// The config in the head commit: a plain file of it, named by its path there.
+fn committed(head: &crate::snapshot::Head, arg: &str) -> Result<Config, String> {
+    let name = arg.strip_prefix("./").unwrap_or(arg);
+    if !crate::config::valid_rel(name) {
+        return Err(format!("`{arg}` is not the path of a file in the commit"));
     }
+    // DD-010: the YAML form wins where both are there
+    let yaml = crate::config::other_format(name);
+    let mut found = None;
+    if name.ends_with(".toml") {
+        found = head.text(&yaml)?.map(|t| (yaml, t));
+    }
+    if found.is_none() {
+        found = head.text(name)?.map(|t| (name.to_string(), t));
+    }
+    let (name, text) = found.ok_or(format!("{name} is not there"))?;
+    crate::config::parse(&text, &name).map_err(|e| format!("invalid config: {e}"))
 }
 
 /// Relative paths (`./x`, `../x`) in a Nix file, resolved against its

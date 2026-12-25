@@ -20,14 +20,15 @@ cannot see, as `{code, input}` (`include-unresolved`, `generate-path-not-literal
 `symlink-outside`, `bazel-snapshot-stale`, ...); such a class always runs. With
 `--explain` it also carries `explain`: per selected class, the changed path, the
 claim that covers it and the edge it came from (`cargo`, `include`, `literal`,
-`build-rs`, `wit`, `bazel`, `zephyr`, `symlink`, `hand`). git is read in-process
+`build-rs`, `wit`, `bazel`, `zephyr`, `symlink`, `c-include`, `hand`). git is read in-process
 (gix): classify starts no `git` or other process.
 
 Each release also ships `sieve-<tag>-wasm32-wasip2.wasm`, the WASI p2
 component. It is the same build CI runs the corpus through under wasmtime,
 byte for byte against the native binary. It covers paths mode only, because
 git mode fails open under WASI. Its digest is in the signed `SHA256SUMS.txt`;
-the component itself is unsigned until sigil#396. Run it with the tree
+the component itself is unsigned until sigil#396. It is for tests as well, because
+a path list must not decide whether a job runs (see "What sieve reads"). Run it with the tree
 preopened and exit codes kept:
 `wasmtime run -S cli-exit-with-code=y --dir .::. sieve-<tag>-wasm32-wasip2.wasm classify --config sieve.toml --paths <p>...`.
 
@@ -44,22 +45,308 @@ check, on any trigger (`check-workflows` gate (a) refuses `push: paths:` too).
 To keep the verdict for `sieve observe`, add `--record "$RUNNER_TEMP/verdict.json"`
 to the one classify step and upload that file. A second classify step fails
 gate (b). The record is written before the outputs; if it cannot be written,
-no output is written and classify exits 2, so every gated job runs.
+no output is written and classify exits 2, so with the form above every gated job runs.
+
+## This version never says skip
+
+`run_all` and every class are `true` in all outputs, whatever changed (REQ-051,
+DD-014). No setting changes that. Check each job condition: it must also run the
+job when a sieve output is empty and when the classify job failed. The form in
+"Use" does both. A condition with `== 'true'` skips the job if the output is
+missing, and that can happen although sieve exits 0:
+
+- the class the job asks for is not in the config sieve reads;
+- an earlier command in the same step wrote to `$GITHUB_OUTPUT` without a line end;
+- `--format github-output` is missing, or the path in `$GITHUB_OUTPUT` is not UTF-8.
+
+`sieve check-workflows` refuses another form, and an output that is not the
+job's own, but only for the required checks in `.github/required-contexts.txt`.
+
+The reason is that sieve could skip a job although the change affected it, and the
+last review before v0.6.0 still found such a case: cargo reads the manifests of
+all members of a workspace, and sieve did not count them.
+
+The JSON has a `report` object with `run_all`, `reason` and `classes`: what sieve
+would have selected. Read it if you like, but never decide with it whether a job
+runs. The sections below describe how `report` is calculated; where they
+say that a class is skipped, read "left out of the report". `sieve equivalence`
+compares your old detector with the report. `sieve observe` finds nothing to count,
+because nothing is skipped.
 
 ## What runs everything
 
 - any event other than `pull_request`; no base sha; a failed or empty diff;
-- `.github/**`, `.cargo/**` at any level, `Cargo.lock`, `rust-toolchain*`,
-  `BUILD`, `*.bzl`, `MODULE.bazel*`, `WORKSPACE*`, `.bazelrc`, `varve.toml`,
-  `varve-realms.toml`, `.gitmodules`, `flake.nix`, `flake.lock`, `lean-toolchain`,
-  and the sieve config itself (built in, not
-  removable), plus the config's `[run_all]` additions;
-- a path no class claims, unless the config's `[inert]` list or the docs rule
-  covers it (a `.md` or `LICENSE*` file that no non-markdown file names);
+- a changed file of one of these names, in any upper and lower case:
+  - `.github/**`, `.gitmodules`, `.bazelignore`, `varve.toml`, `varve-realms.toml`
+    and the sieve config, at the top of the repository;
+  - at any level: `.cargo/**`, `rust-toolchain*`, `BUILD`, `BUILD.bazel`, `*.bzl`,
+    `MODULE.bazel*`, `WORKSPACE*`, `.bazelrc`, `.bazelversion`, `flake.nix`,
+    `flake.lock`, `lean-toolchain` and `Cargo.lock` (a nested one only under some
+    conditions, see "Nested workspace lockfiles").
+
+  These are built in and can't be removed. `[run_all]` adds to them: `files` are
+  whole paths, `prefixes` and `suffixes` the start and end of a path, `basenames`
+  whole file names. Patterns with `*` are an error, here, in `[inert]`, in `hand` and
+  in `not_read`;
+- a path no class claims, unless it is on the `[inert]` list or on the
+  `not_read` list of every class. A `.md` or `LICENSE*` file on every `not_read`
+  list still runs everything when a non-markdown file names it. That does not
+  hold for a file on `[inert]`, and files on `[docs] namer_exclude` are not
+  searched for the name;
+- a file that is on `[inert]` and claimed by a class;
+- two commits sieve cannot read completely: see "What sieve reads" below;
 - any internal failure: the reason starts with `internal:` and a GitHub
   `::warning::` is printed.
 
-With `--paths`, `--paths-file` or `GATE_PROBE_FILES` sieve makes no git call.
+## When a class is skipped
+
+A job is skipped only if ALL of this holds; everything else runs
+(REQ-047, REQ-048, DD-012):
+
+1. The event is a pull request (or a merge queue entry where that is switched
+   on), and sieve could read the config and a diff that isn't empty.
+2. The build graph of every class was derived within its limits, and this class
+   has no input sieve can't resolve.
+3. No changed file is one that runs everything (CI, toolchain, lockfiles,
+   sieve's own config and so on; the list is above).
+4. Every changed file is on the inert list or on this class's own `not_read`
+   list.
+5. This class's build graph claims none of the changed files.
+6. Every changed file that isn't inert still exists after the change, in the
+   same spelling, with a plain ASCII name. (Not needed for a class without a
+   build graph.)
+
+### What sieve reads
+
+With `--base` sieve reads two commits and nothing else (REQ-050): the base and the
+head (`--head`, default `HEAD`). The changed files are the differences between
+their two trees. The config and all files the graph reads are the head's objects,
+which sieve writes into a new folder of its own and removes afterwards. The
+working folder, the index, line-end settings, filters, `.gitattributes`,
+replacement objects and git's environment variables take no part.
+
+On a pull request pass `github.event.pull_request.base.sha` as `--base` and leave
+`--head` out: `actions/checkout` checks out the merge commit, and that is the head
+sieve then judges. Both commits have to be in the clone: `fetch-depth: 2` is
+enough for that, and `fetch-depth: 0` always is.
+
+Everything runs when
+- an object of one of the two commits is missing or damaged;
+- the head's config is missing, invalid or not a plain file. `--config` names it by
+  its path in the commit. The config on disk must be readable too; it names the
+  classes only where the head's cannot be read;
+- two names in the head differ only in upper and lower case;
+- the head's files are larger than 1 GiB together, or the folder can't be written.
+
+**A link or a submodule anywhere in the head** makes every class with a build graph
+run, because sieve does not look behind it. A class with only `hand` entries runs
+when one of them touches it. Whether submodules are fetched makes no difference.
+
+**A `.gitattributes` in the head that sets a filter** (Git LFS, encryption) makes every
+class with a build graph run: the commit then holds something else than the job
+reads. sieve does not see a filter that only the runner's git settings define.
+
+**Path lists are for tests.** `--paths`, `--paths-file` and `GATE_PROBE_FILES` (and
+with them the WASI component) read the files on disk. sieve cannot tell whether
+the list and the disk belong together, so never decide with them whether a job
+runs. `check-workflows` refuses a classify step that uses one of them, or
+`--head`. `GATE_PROBE_FILES` together with `--base` is an error. sieve only checks
+against the index that no tracked file is missing and which files still exist.
+
+Every output says what was looked at: `compared` is `commits`, `paths`, or `nothing`
+when everything runs without a look (another event, no base). It is not a proof
+that a skip is right: that rests on the six conditions and on `not_read`.
+
+What sieve does not read from the commits, and what a job can still see: the
+runner's own tools, environment and caches, and what an earlier step wrote.
+
+A renamed file counts as one deleted and one added. A class without a build graph
+has only `hand` entries. A job that reads several classes is skipped only when
+all of them are.
+
+That another class claims a file does not count. The graph can miss an input,
+and it misses it silently, so it can only add runs. What remains to trust is
+condition 4: a list written by hand. A wrong entry that the graph does not
+notice skips a job wrongly.
+
+```toml
+[class.b]
+cargo = ["b/Cargo.toml"]
+not_read = ["a/", "docs/", "README.md"]
+```
+
+A class without `not_read` is skipped for inert files only.
+
+### Before a class gets a `not_read` list
+
+sieve can't check these three rules yet. They are duties of the repository:
+
+1. **An entry needs its proof:** the job has passed in the copy that
+   `sieve unread --copy` makes. Keep the commit, the date, the job and the result
+   next to the entry. When the job's definition or its command changes, the
+   proof no longer counts: take the entry out until the job has passed in a new
+   copy. Without the entry the job runs.
+2. **Everything runs once a night on main, without sieve.** A job that is red
+   there and was skipped on the pull request is a wrong skip. Count it, report
+   it, and turn skipping off in that repository until it is explained.
+3. **The merge queue runs everything:** see "Merge queues" below.
+
+Two commands help:
+
+- `sieve check-graph` fails when an entry covers a file the graph shows the class
+  reads, and when an entry matches no tracked file.
+- Run the job without the files, for example every night on main:
+
+  ```sh
+  sieve unread --config sieve.toml --class b --copy ../without-b
+  cd ../without-b   # then run the job as usual, with a build folder of its own
+  ```
+
+  `--class` is given once per classifier output the job's `if:` reads. Without
+  `--copy` the command lists the files. With it, sieve writes the other files of
+  HEAD into a new folder; it never removes a file and never changes your
+  repository. It reads the git objects itself and starts no program, so no
+  hook or filter runs. It refuses when tracked files differ from HEAD (also when
+  a filter such as Git LFS or a line-end setting makes them differ), when the
+  folder exists and when it lies inside any repository. Submodules are empty and
+  the copy has no `.git`; if the job calls git, commit the copy first
+  (`git init && git add -Af && git commit -m copy`; without `-f` git leaves out
+  tracked files that `.gitignore` names).
+
+  Don't share `CARGO_TARGET_DIR` or a build cache with the full checkout: cargo
+  can then run the test programs it built there, and the result says nothing
+  about the copy. sieve prints a warning when the environment or a cargo config
+  file puts cargo's build folder for the copy outside it. It doesn't see a
+  setting made later or a cache that a later step restores.
+
+  sieve refuses the copy (exit 3) when a file left out can still be opened
+  there: under another spelling of its name on a disk that ignores case, or
+  through a link to the full tree, a place in it or a folder above it. A link
+  to another worktree or another clone of the repository isn't recognized. A link to any other place outside the
+  copy gives a warning.
+
+  A job that fails now needs a file it says it doesn't read. A job that ignores a
+  missing file stays green.
+
+## Known limits
+
+Read these before you rely on a skip or on a green check.
+
+The build graph misses an input written in one of these forms. That leaves a class
+out of the report wrongly only if `not_read` or `[inert]` also covers the file:
+- the `Cargo.toml` of another member of the same workspace, or of a folder above
+  the package. cargo reads them all: a version requirement or an edition there can
+  break a package that did not change. The copy made by `sieve unread --copy` does
+  not show it either;
+- what a job reads besides files: the commit message, the author, tags, history;
+- a job that walks the whole tree, such as a spelling or format check;
+- a `bindgen!` or `migrate!` macro that names no folder and reads a default one;
+- the forms listed under "The graph does not see everything" below;
+- a macro that reads a path from any place but the package folder, its `src/`
+  or the file itself;
+- a build script that reads from a folder it finds with `.parent()`, or prints
+  `rerun-if-changed` with a path that is not one literal;
+- Cargo: a workspace member under a pattern with `[...]` or in a hidden folder, a
+  dependency taken from the root of a workspace that excludes the package;
+- Rust: `#[path]` in a module written inside a file under `tests/`, `examples/` or
+  `src/bin/`; a source folder that is a link, when a path in it goes up with `..`;
+- names built at run time: a format string with a width (`{:02}`), with a hole in
+  place of a folder or for a hidden file, and a pattern given to a glob library;
+- Zephyr: a `module.yml` without `cmake:` or with a comment on that line,
+  `board_root` or `dts_root` set to `.`, a source name with a blank;
+- Bazel: `local_path_override`, and a rule after a string that contains `load (`;
+- C: `#include` continued on the next line or written with `<../..>`;
+- a build folder named `target` with cargo's tag, in a tree without `.git`;
+- a file whose name in the source text uses another Unicode spelling, when the
+  changed file itself has a plain ASCII name (`ſ.txt` for `s.txt`).
+
+`sieve check-graph`:
+- it refuses a workspace that has no members;
+- rustc's own `.d` file of a nested package names paths sieve can't place; give
+  it cargo's file (`target/debug/lib<name>.d`).
+
+`sieve unread --copy`:
+- it does not recognize a link to another worktree or clone, or one whose target
+  is made later;
+- it warns about a build folder set in the home folder even if the repository's
+  own config overrides it;
+- a signal in the middle leaves an incomplete copy without a message;
+- a repository with SHA-256 object names is refused, with a message that does
+  not name the reason.
+
+`sieve equivalence`:
+- an old detector that prints an output only when it is `true` needs a wrapper
+  that prints `false` as well;
+- what a detector writes after it has ended is not read. One that leaves a
+  background program with its output open costs the full time limit per commit;
+- a detector that leaves its own process group can outlive the time limit;
+- the old commits are judged with today's checkout. A file that is gone since then
+  counts as deleted, so a narrowing for it does not show.
+
+`sieve observe`:
+- with every attempt of a run in the file (`filter=all`), a failed first attempt
+  counts as a miss and the job counts twice; use the latest attempts;
+- a job on the map that does not run on main makes every run exit 3.
+
+`sieve review` decides from file names and text. It does not see a script without
+`#!` under an unknown ending, a word split over two lines, a byte order mark in
+front of `#!`, or what a submodule bump brings in.
+
+A folder named `target` that cargo did not tag is read as source; a file in it
+that sieve can't resolve makes the class always run.
+
+## What check-workflows cannot see
+
+`check-workflows` refuses a gated job whose cargo command builds a package its
+classes leave out, and a cargo command it cannot read. It is a check for
+mistakes, not a proof. It does not see:
+
+- what a script, `make`, `bazel`, a Python step or a third-party action runs,
+  or a local JavaScript or Docker action (that one is refused);
+- a script that ends early by itself, or `cmd || true` in a required job;
+- a command built in a way sieve does not read: `^` line ends in `cmd`, a list in a
+  Python step, a program or folder taken from a YAML anchor, `default-members`;
+- a required job or never-skip job that has no steps or only prints something, or
+  a matrix or strategy that is one expression;
+- a step of the classifier job that replaces the `sieve` program or the config.
+
+It prints `may not run` for a step whose `if:` depends on the event or the
+matrix, and `never runs` for a constant false one. Read those lines. The test
+that does not depend on reading workflows is the job run in the copy that
+`sieve unread --copy` makes.
+
+A script over 64 KiB or with more than 200 commands to check, a workflow file
+over 1 MiB, a job of more than 1000 steps, a matrix of more than 256
+rows and more than 1000 required contexts are refused.
+
+## Merge queues
+
+By default every merge queue run runs everything. Keep it that way unless the
+repository's owners have decided otherwise for this repository.
+
+With `[merge_group] classify = true`, sieve compares a queue entry with `merge_group.base_sha`, the entry
+before it, so it sees only its own pull request. That is right only while
+every entry must pass: keep "Only merge non-failing pull requests" on (grouping
+strategy `ALLGREEN`). With `HEADGREEN` GitHub merges a whole group when its last
+entry is green, and that entry may have skipped the job that failed for an
+earlier one.
+
+## Limits on what is read
+
+sieve ends cargo after 120 seconds and the old change detector after 300, each
+with its process group. A program one of them moved to a group of its own runs
+on, and so does the detector when sieve itself is ended by a signal.
+
+A YAML file nested more than 500 levels deep, aliases included, counts as
+unreadable. For a workflow file that selects everything; for `sieve.yaml` it is
+a config error, exit 2.
+
+The config, the required-contexts file and the workflow files are never read
+through a link: a linked config is a config error, exit 2. Any other file is
+read through a link only when its target is a regular file inside the
+repository and not in `.git`.
+
+With `--paths`, `--paths-file` or `GATE_PROBE_FILES` sieve reads no commit.
 When the tree is a git repository it still lists files from the index (read
 in-process), so untracked residue (agent worktrees, build logs, bytecode) is
 not read. Only when there is no `.git` does it walk the tree, and then the docs
@@ -69,14 +356,56 @@ A path with a control character, `..`, `.` or an empty component is malformed
 and selects everything. In log lines sieve prints every character outside
 printable ASCII, and `#` and `%`, as `?`, so a path cannot forge a workflow
 command. The JSON carries the exact path, with `##[` written as `#\u0023[`,
-which a JSON parser reads as the same text.
+which a JSON parser reads as the same text. The `--record` file uses the
+same escape, so a parser reads the exact values but a plain text search does not
+find `##[` in it. Do not print the file into a CI log.
 
 Symlinks at or inside a claimed path are followed: a target inside the
 repository is claimed too, a target outside makes the class always run.
 
 A class with an input sieve cannot resolve (an `include!` built from an
-unknown env var, a non-literal `generate!` path, a stale Bazel snapshot)
-always runs.
+unknown env var or renamed with `use ... as`, a non-literal `generate!` path,
+a Bazel glob, a stale Bazel snapshot) always runs.
+
+What a class's inputs are derived from:
+
+- Cargo: path dependencies, workspace members, the workspace root's `[patch]`
+  and `[replace]`, and `[patch]` and `paths` of every `.cargo/config.toml` at
+  or above the package and of the files these include.
+- Build scripts: string literals that name a path. One that watches the
+  repository's top folder (`rerun-if-changed=..`) makes the class always run.
+- Rust: modules, `#[path]`, `include!`, `include_str!`, `include_bytes!`,
+  `include_dir!`, `generate!`, string literals that name an existing file, and
+  the existing files a format string such as `../data/{n}.txt` can name.
+- C, C++ and assembler: `#include "x.h"` relative to the including file.
+- Bazel: every string of a BUILD file that names a file or a target of the
+  repository, except `visibility` and `load`. A snapshot holds plain paths from
+  the repository's top folder; a label or anything else in it is an error, and
+  everything runs. One whose `fingerprint_files` names no file is stale.
+- CMake under a Zephyr module: every word that names an existing path relative
+  to its file, also behind `${CMAKE_CURRENT_SOURCE_DIR}`.
+
+A name counts in any case, because macOS and Windows open `docs/x` as `Docs/x`.
+A folder named `target` counts like any other unless cargo made it and git
+tracks nothing in it.
+
+The graph does not see everything. Examples: a literal that names only the
+repository's top folder (`".."` in a test that then searches it), a build
+script that puts such a path together (`.parent()`, `.join("..")`), a header found through an include path
+(`-I`), a path put together at run time in another way, a Kconfig `source`, a
+CMake path behind any other variable (`cmake_root_vars` names those that stand
+for the module root), a Cargo
+target without `path` when automatic targets are off, a module a macro
+declares, a Cargo source replaced in `.cargo/config.toml`, files a runner or
+linker argument names, `.incbin` in a `.S` file, `#embed`, a CMake `file(GLOB)`
+with a name in front of the `*`, and a macro in a `.bzl` file. Never put such a
+file on `not_read`. Modules nested more than 64 deep, or more than 1000
+`#[path]` in one file or 1000 format strings with a path in one class, make the
+class always run.
+
+A graph that takes longer than 120 seconds is not used, and everything runs. A
+file over 128 MiB counts as unreadable. When the names of all tracked files and
+folders together exceed 64 MiB, every class with a graph always runs.
 
 ### Nested workspace lockfiles (REQ-027)
 
@@ -104,127 +433,11 @@ workspace directory. It still selects everything when:
 
 The repository-root `Cargo.lock` always selects everything.
 
-### Scoped leaf-workflow edits (opt-in, REQ-030)
+### Workflow edits
 
-With `[workflows] scope_leaf_edits = true`, an edit to one file directly under
-`.github/workflows/` can select less than everything. In git mode sieve reads
-the file at the merge base and at head. If only job bodies changed, it selects
-the classes the classifier `if:` reads for:
-- the changed and added jobs;
-- every job that needs a changed job, transitively;
-- every job those need.
-
-An ungated changed job selects nothing, because it runs on every pull request
-anyway. The checkout needs the history with blobs (`actions/checkout` with
-`fetch-depth: 0` and no `filter: blob:none`): without the workflow at the merge
-base, the edit selects everything and the reason says so. The edit still
-selects everything when:
-- the file is added, deleted or reusable (`on: workflow_call`);
-- anything outside `jobs:` changed;
-- a job is removed;
-- a job running `sieve classify` changed;
-- a changed job changed `if`, `needs`, `continue-on-error`, `strategy`, `uses`
-  or `outputs`, or a step's `if`/`continue-on-error`;
-- a `needs:` entry is not exactly a job id (GitHub matches it ignoring case);
-- a step with `continue-on-error` changed;
-- an affected job has a step `if:` reading any context but `github` or
-  `runner`, or a `strategy` computed from an expression;
-- an affected job reads `needs` outside its `if:` and `needs:` (in `env:`,
-  `with:` or a `run:` script, which could skip its own work on a classifier
-  output); only `${{ … }}` and `if:` values count, so the word in a
-  shell comment does not;
-- a job in the closure has any `if:` other than the exact classifier form or
-  `always()`/`!cancelled()`;
-- the file uses a YAML merge key;
-- nothing changed once parsed (comments, layout);
-- `[run_all]` lists the file.
-
-`--paths` has no base version, so there `.github/` still selects everything.
-Composite actions, reusable workflows and everything else under `.github/`
-also always select everything, with two exceptions (v0.4.1, sieve#27):
-
-- **A file with no classifier (REQ-035).** When the edit above would select
-  everything, but neither version of the file hosts a job running
-  `sieve classify`, calls a reusable workflow, has a job `if:` other than
-  `always()`/`!cancelled()`, has a step `if:` reading any context but `github`
-  or `runner`, has a job that reads `needs` outside its `needs:` list, or has
-  a job that needs another (which could pass it a gate as an artifact), it
-  selects no class instead: `needs:` stays inside a file, so none of its jobs can be
-  gated, and they all run anyway. The `if:` condition covers a classifier sieve
-  does not recognise (a wrapper script, an action). Everything still runs when
-  either version uses a merge key, has no `on:`, is reusable or triggered by
-  `workflow_run`, when another workflow runs on `workflow_run` of it, and when
-  the file is deleted.
-- **Files GitHub's services read (REQ-036).** `.github/dependabot.yml`,
-  `CODEOWNERS`, `FUNDING.yml`, `PULL_REQUEST_TEMPLATE.md` and files under
-  `ISSUE_TEMPLATE/` or `PULL_REQUEST_TEMPLATE/` select only the classes that
-  claim them, unless `[run_all]` lists them or any other tracked file (a
-  workflow, an action, a script, a doc include; the sieve config excepted)
-  contains their name.
-
-Every scoped `.github/` edit (REQ-030, REQ-035, REQ-036) also selects the
-classes gating jobs that lint the whole repository, and every job those
-need: a step whose `run:` or `uses:` (a local composite action included)
-names actionlint, yamllint, zizmor, pre-commit, prek, super-linter,
-megalinter, checkov, prettier, typos, codespell, reuse, markdownlint, lychee,
-check-jsonschema, editorconfig-checker, biome, dprint or taplo. Local
-composite actions and local reusable workflows are inlined, recursively (a
-`./<p>/...` path after a same-repository `actions/checkout` with `path: <p>`
-earlier in the job resolves to the repository's own `./...`); a
-local `uses:` that resolves to no tracked file, or sits under a path checked
-out from another repository or ref (or rewritten by a later step: see below), or follows
-a checkout sieve cannot model (a fork, an expression or `..` path), a linter job gated by an
-`if:` that is not the classifier form, or a linter step behind its own
-step-level gate makes the edit run everything. Remote actions and remote
-reusable workflows are not inlined. A step that rewrites the workspace root (a `git
-checkout` of another ref before a local `uses:`) is not detected. An action
-input that rewrites a checked-out path is seen only when its key is
-path-like (`path`, `dest`, `dir`, `cwd`, `*-dir`, ...). A later `run:` step rewrites the path
-when one of its commands is a writer (git other than its read-only
-subcommands and options, rm, mv, cp, tar, rsync, curl, an in-place `sed`,
-`perl`, `yq` or `awk`, `sort -o`, `docker run`/`cp`, `cmake -E` or its build
-and install trees, `gh` downloads and checkouts, a redirection; as the command
-name or anywhere after a wrapper such as `sudo -u x` or `timeout 5m`) and names
-the path or runs in it. A writer's name as a mere argument (`grep -q zip`,
-`west sdk install`) is not a writer; a writer word after an unknown command (`with-device rm`)
-counts when a later word names the path outright. Any tool's output flag
-(`-o`, `--output`, `--target`, `--prefix`, `--dest`, ...) naming the path
-outright counts (`ncc build -o p/dist`). A build directory (`--build-dir`, `cmake -B`) is
-a program's own output, not an output flag. Data tools that run another
-command (`npm exec`, `yarn dlx`, `go run`, `bazel run`) are scanned like
-wrappers. A cwd in the path counts for extractors, clones and downloads
-without an output flag, and for any writer with a relative operand. A step whose shell is not bash or sh
-(`shell: pwsh`, or a Windows runner without `shell:`) is not parsed: any
-mention of the path counts; a `runs-on` expression applies both. The path is named: literally,
-through a variable assigned a path naming it (step, job or workflow `env:`,
-the script, a `for` loop, an array, an expansion operand), or by running in
-it (`cd`, `working-directory:`). Shell comments, reads (`grep`, `cat`,
-`-s "$GALE_ROOT"`), branch names and `gh -R owner/repo` do not count
-(sieve#41). An unassigned or indirect variable, an expression or `~` in a
-written path, a `cd` to one, code piped into a shell, `xargs` feeding a
-writer, `sh -c` and `eval` code, inline interpreter code naming the path, and
-an unparseable script (an unclosed quote, substitution or here-document)
-count as a rewrite; a source path counts like a destination. A program that
-writes into the path on its own (`make`, `cargo`, `west`, `source x.sh`) is
-not seen. The scanner is built for honest scripts and fails closed on
-what it cannot place; it is not a sandbox. A rewrite hidden on purpose (a
-program or a downloaded script that writes the path, or code assembled at run
-time) is not seen, the same limit as a program that writes on its own. The
-workflow edit that adds such a step is itself scoped to the job it edits, so
-that job runs on that pull request. Only the linter names above are detected: any other check that reads
-`.github/` (a script, a `make` target, another tool) needs its class to claim
-`.github/` (`hand = [".github/"]`) when scoping is on. check-graph counts such a claim
-under scoping.
-
-Scoping reads gates from the workflow text. A job that receives a gate out
-of band (it downloads an artifact the classifier wrote and exits early on it)
-is not seen by REQ-030; such a job must carry the classifier `if:` itself.
-
-Scoping decides only what this pull request runs. It does not re-check that an
-edited job's gate still covers what the job now builds: an edit that makes a
-b-gated job build class a's code is scoped to b, and later a-only changes skip
-that job. `check-workflows` gate (d) catches this for `cargo -p` and
-`--manifest-path`; the false-skip controls cover the rest.
+Every change under `.github/` runs everything. Earlier versions could narrow this
+with `[workflows] scope_leaf_edits`; v0.6.0 removed it (DD-013). `true` and
+`false` are still accepted and do nothing; any other value is an error.
 
 ## sieve.toml and sieve.yaml
 
@@ -249,10 +462,11 @@ prefixes = ["artifacts/"]
 
 [class.proofs]
 cargo = ["Cargo.toml"]           # roots: path deps, targets, #[path], include!, ... followed
-cargo_glob = ["drivers/*-thin/Cargo.toml"]
+cargo_glob = ["proofs/*-thin/Cargo.toml"]
 zephyr = ["zephyr/module.yml"]
-bazel_build = ["proofs/BUILD.bazel"]   # literal srcs only
+bazel_build = ["proofs/BUILD.bazel"]   # literal lists only; a glob is refused
 hand = ["proofs/"]               # HAND-MAINTAINED; `sieve graph` labels these "hand"
+not_read = ["drivers/", "docs/"] # HAND-MAINTAINED: only these (and [inert]) skip the class
 true_inputs = ["proofs/sem.v"]   # check-graph: each must select this class via the graph
 ```
 
@@ -269,8 +483,14 @@ sieve equivalence --config sieve.toml --old python3 --old-arg tools/ci/classify-
 For each of the last 400 first-parent commits it runs the old detector with
 `GATE_PROBE_FILES` set to that commit's diff, classifies the same paths with
 sieve, and compares class by class. Exit 0 means no commit selects less under
-sieve and every commit was compared; any narrowing or a failed run of the old
-detector exits 1. On gale's history against its Python reference: 400/400
+sieve and every commit with changed files was compared; an empty commit is
+listed as skipped. Any narrowing exits 1, and so does a commit that could not
+be compared: the old detector failed or left out an output that `--map` names,
+or sieve could not derive its graph. Exit 3 means that no commit could be
+compared, that the old detector never printed `true` or `false` for a class
+(give it an output with `--map`), or that a shallow clone holds fewer commits
+than asked for. A warning names each class the old detector never selected:
+for that one the comparison shows nothing. On gale's history against its Python reference: 400/400
 identical.
 
 ## Counting observed misses
@@ -288,6 +508,16 @@ sieve observe --config sieve.toml --verdict verdict.json --results jobs.json
 Each job that failed while sieve selected none of its classes
 (`[workflows.job_outputs]`) is an observed miss, and `observe` exits 1. It is
 a field oracle beside plant's planted controls.
+
+A results file is refused (exit 3) when it holds another number of jobs than
+its `total_count`, the same job twice, or an entry without `name` or
+`conclusion`, so fetch every page once. A job of `[workflows.job_outputs]` with
+no result is listed in `jobs_without_result`; observe exits 3 when sieve would
+have skipped that job, and when none of the jobs it would have skipped has
+concluded. Every conclusion counts as a failure except `success` and those that
+say nothing (`cancelled`, `skipped`, `neutral`, `stale`, `action_required`,
+none yet). A failed job that is not on the map is only counted: sieve never
+skips it.
 
 Misses are reported as m of N. N (`compared_skipped_jobs`) counts the jobs
 sieve would have skipped that concluded in the full run; a cancelled or
@@ -320,11 +550,11 @@ signed release and the layer pin; `sieve review --print-rules` prints them:
 | id | owner review for |
 |---|---|
 | R0 | the review gate and its rules |
-| R1 | `release.yml`, `scripts/release-*`, and any workflow, action, script, Makefile or justfile that mentions cosign, attest, sigstore or `id-token: write` (any case) before or after the change |
-| R2 | `.github/required-contexts.txt`, CODEOWNERS, `.github/rulesets/`, `.github/settings.yml`, `sieve.toml`, `sieve.yaml`, `sieve.yml` |
+| R1 | `release.yml`, `scripts/release-*`, and any workflow, action, script (`scripts/`, or by its ending: `.sh`, `.bash`, `.zsh`, `.py`, `.pl`, `.rb`, `.ps1`), makefile or justfile (also a file of any name that starts with `#!`, or one that such a name links to) that mentions cosign, attest, sigstore or `id-token: write` (any case, quotes or blanks) before or after the change |
+| R2 | `.github/required-contexts.txt`, CODEOWNERS, `.github/rulesets/`, `.github/settings.y(a)ml`, `sieve.toml`, `sieve.yaml`, `sieve.yml` |
 | R3 | `varve.toml`, `varve-realms.toml`, `rust-toolchain(.toml)` |
 | R6 | every `.github/workflows/`, `.github/actions/` and `action.y(a)ml` edit, until a sandbox signal exists |
-| R7 | `deny.toml`, `audit.toml`, `.cargo/audit.toml`, and any added line naming a `RUSTSEC-` id (any case) in a workflow, action, script, Makefile, justfile or TOML file; a line counts as added when head has more copies of it than the merge-base |
+| R7 | `deny.toml`, `.deny.toml`, `audit.toml`, `.cargo/audit.toml`, and any added line naming a `RUSTSEC-` id (any case) in a workflow, action, script, makefile, justfile, `#!` or TOML file; a line counts as added when head has more copies of it than the merge-base |
 
 A repository adds rules in `.github/sieve-review.toml`: `all = true` makes
 every change owner-review (layer repositories, private configuration), and
@@ -424,7 +654,7 @@ verified release archive).
 
    The fraction that ran everything is the too-wide signal; a drift towards
    all of them shows up as a number instead of as nothing. The base must be
-   in the clone (fetch with enough depth), or classify fails open, which the
+   in the clone (fetch with enough depth). Otherwise classify fails open, which the
    replay counts as run_all.
 
 ## Verification

@@ -39,19 +39,24 @@ smoke() {
   rc=0; "$bin" --no-such-flag >/dev/null 2>&1 || rc=$?
   [ "$rc" = 2 ] || die "an unknown flag exited $rc, not 2"
 
-  # A two-class fixture: a crate change selects its class only, a docs change
-  # selects nothing, a .github change selects everything, a bad config exits 2.
+  # A two-class fixture: a crate change selects its class only, a listed docs
+  # change selects nothing, an unlisted file selects the class it is not listed by, a .github change selects everything, a bad config exits 2.
   t=$(mktemp -d)
   trap 'rm -rf "${t:-}"' EXIT
   mkdir -p "$t/a/src"
   printf '[package]\nname = "a"\nversion = "0.1.0"\n' > "$t/a/Cargo.toml"
   printf 'pub fn a() {}\n' > "$t/a/src/lib.rs"
   printf '# r\n' > "$t/README.md"
-  printf '[class.a]\ncargo = ["a/Cargo.toml"]\n[class.b]\nhand = ["b/"]\n' > "$t/sieve.toml"
+  printf '[class.a]\ncargo = ["a/Cargo.toml"]\nnot_read = ["README.md", "b/"]\n[class.b]\nhand = ["b/"]\nnot_read = ["README.md", "a/src/"]\n' > "$t/sieve.toml"
   out=$(cd "$t" && "$bin" classify --config sieve.toml --paths a/src/lib.rs)
-  echo "$out" | grep -q '"run_all": false' || die "a crate change ran everything: $out"
+  echo "$out" | grep -q '"b": false' || die "the report selected another class for a crate change: $out"
   echo "$out" | grep -q '"a": true' || die "a crate change did not select its class: $out"
-  echo "$out" | grep -q '"b": false' || die "a crate change selected another class: $out"
+  echo "$out" | grep -q '"reason": "this version of sieve skips nothing"' || die "a crate change did not say that nothing is skipped: $out"
+  out=$(cd "$t" && "$bin" classify --config sieve.toml --paths a/Cargo.toml)
+  echo "$out" | grep -q '"b": true' || die "a file on no list of b did not select it: $out"
+  # What a workflow reads never says skip (REQ-051); only the JSON report does.
+  gh=$(cd "$t" && env -u GITHUB_OUTPUT "$bin" classify --config sieve.toml --paths README.md --format github-output)
+  [ "$(echo "$gh" | grep -c '=true$')" = 3 ] && ! echo "$gh" | grep -q '=false' || die "an output says skip: $gh"
   out=$(cd "$t" && "$bin" classify --config sieve.toml --paths README.md)
   echo "$out" | grep -q '"a": false' || die "a docs change selected a class: $out"
   out=$(cd "$t" && "$bin" classify --config sieve.toml --paths .github/workflows/ci.yml)
