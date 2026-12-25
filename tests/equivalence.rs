@@ -69,8 +69,11 @@ fn cfg(d: &Path) -> PathBuf {
     c
 }
 
+/// Named after the test's own repository: the tests run at the same time, and
+/// two of them writing one file leave a mix that the shell cannot parse.
 fn script(d: &Path, name: &str, body: &str) -> PathBuf {
-    let p = d.parent().unwrap().join(name);
+    let repo = d.file_name().unwrap().to_string_lossy();
+    let p = d.parent().unwrap().join(format!("{repo}.{name}"));
     fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
     #[cfg(unix)]
     {
