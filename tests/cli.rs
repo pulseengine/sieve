@@ -636,7 +636,7 @@ fn an_output_file_that_can_only_be_written_still_gets_every_output() {
     );
 }
 
-// sieve#88: a file system may refuse such a name (macOS does); then sieve must
+// sieve#88: written on Linux. macOS refuses such a file name; there sieve must
 // say so and fail, never print the outputs instead
 // rivet: verifies REQ-052
 #[cfg(unix)]
@@ -657,16 +657,15 @@ fn an_output_path_that_is_not_utf8_is_written_or_an_error() {
     let stdout = String::from_utf8_lossy(&o.stdout);
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(!stdout.contains("run_all="), "outputs on stdout: {stdout}");
-    // whether this file system takes the name, found out without sieve
-    let probe = d.join(std::ffi::OsStr::from_bytes(b"probe\xff"));
-    if fs::write(&probe, "").is_ok() {
+    if cfg!(target_os = "macos") {
+        assert_eq!(o.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("cannot write GITHUB_OUTPUT"), "{stderr}");
+    } else {
         assert_eq!(o.status.code(), Some(0), "{stderr}");
         assert_eq!(
             fs::read_to_string(&out).unwrap(),
             "run_all=true\ncompared=paths\na=true\nb=true\n"
         );
-    } else {
-        assert_eq!(o.status.code(), Some(2), "{stderr}");
-        assert!(stderr.contains("cannot write GITHUB_OUTPUT"), "{stderr}");
+        println!("not-utf8: the outputs are in the file");
     }
 }
