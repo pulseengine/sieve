@@ -618,19 +618,16 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
         if let Some(w) = &warning {
             println!("{w}");
         }
-        match std::env::var("GITHUB_OUTPUT")
-            .ok()
-            .filter(|s| !s.is_empty())
-        {
+        // Only an unset (or empty) variable means stdout: a path that is not
+        // UTF-8 is still a path (sieve#88).
+        match std::env::var_os("GITHUB_OUTPUT").filter(|s| !s.is_empty()) {
             Some(f) => {
-                let r = std::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(&f)
-                    .and_then(|mut fh| fh.write_all(body.as_bytes()));
-                if let Err(e) = r {
+                if let Err(e) = append_lines(std::path::Path::new(&f), &body) {
                     // No outputs written: the consumer's `!= 'false'` runs everything. Go red too.
-                    log::err!("sieve: cannot write GITHUB_OUTPUT {f}: {e}");
+                    log::err!(
+                        "sieve: cannot write GITHUB_OUTPUT {}: {e}",
+                        f.to_string_lossy()
+                    );
                     return ExitCode::from(2);
                 }
                 for l in &lines {
@@ -646,6 +643,28 @@ fn emit(v: &Verdict, format: &str, explain: bool, record: Option<&str>) -> ExitC
         println!("{}", log::json(&verdict_json(v, explain)));
     }
     ExitCode::SUCCESS
+}
+
+/// Append `body` to a file of lines. If the last line there has no end, `body`
+/// would continue it and lose its own first line (sieve#87). A file whose end
+/// cannot be read gets a line end too: the runner ignores an empty line.
+fn append_lines(path: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let ends_a_line = || -> std::io::Result<bool> {
+        let mut r = std::fs::File::open(path)?;
+        r.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        r.read_exact(&mut last)?;
+        Ok(last == *b"\n")
+    };
+    // Only a regular file has an end to look at, not a terminal or a pipe.
+    let glue = meta.is_file() && meta.len() > 0 && !ends_a_line().unwrap_or(false);
+    file.write_all(format!("{}{body}", if glue { "\n" } else { "" }).as_bytes())
 }
 
 /// Why everything runs when the classifier itself found no reason (REQ-051).

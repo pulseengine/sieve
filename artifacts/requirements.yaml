@@ -1315,6 +1315,47 @@ artifacts:
     links:
       - {type: satisfies, target: SC-003}
 
+  - id: REQ-052
+    type: requirement
+    title: Every classify output reaches the file GITHUB_OUTPUT names, or the step fails
+    status: implemented
+    release: v0.7.0
+    description: >
+      Outputs that go missing while sieve exits 0 skip a job whose condition is
+      `== 'true'`. If the last line of the file has no end, sieve writes one
+      before its own lines (sieve#87). A path that is not UTF-8 is used as it
+      is; only an unset or empty variable means stdout (sieve#88).
+    fields:
+      priority: should
+      category: functional
+      verification-criteria: >
+        tests/cli.rs runs classify with a file whose last line has no end, with
+        a file that can only be written, and with a path that is not UTF-8.
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SC-003}
+
+  - id: REQ-053
+    type: requirement
+    title: check-workflows names every job that reads a sieve output and was not checked
+    status: implemented
+    release: v0.7.0
+    description: >
+      The conditions are checked for the required checks only. Every other job
+      that reads an output of the classify job through `needs` is listed in the
+      text and in the JSON's not_checked list (sieve#89): as a warning if a
+      condition of the job or of a step differs from the documented form, else
+      as a note. It does not change the exit code.
+    fields:
+      priority: should
+      category: functional
+      verification-criteria: >
+        tests/workflows_gates.rs plants eight such jobs, each listed with its
+        level, and five that read no output of sieve, none listed.
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SC-003}
+
   - id: FEAT-012
     type: feature
     title: Risk-based review classifier and gate (merge-on-green or owner-review)

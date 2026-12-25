@@ -595,3 +595,78 @@ fn the_json_verdict_still_carries_the_exact_path() {
         "{stderr}"
     );
 }
+
+// sieve#87
+// rivet: verifies REQ-052
+#[test]
+fn a_last_line_without_an_end_in_the_output_file_stays_its_own_line() {
+    let d = tree("line-end");
+    let out = d.join("gh_out");
+    let outputs = "run_all=true\ncompared=paths\na=true\nb=true\n";
+    for (before, want) in [
+        ("version=1.2", format!("version=1.2\n{outputs}")),
+        ("version=1.2\n", format!("version=1.2\n{outputs}")),
+        ("version=1.2\r\n", format!("version=1.2\r\n{outputs}")),
+        ("", outputs.to_string()),
+    ] {
+        fs::write(&out, before).unwrap();
+        let (code, err) = classify_gh(&d, &["a/src/lib.rs"], &[], &out);
+        assert_eq!(code, Some(0), "{before:?}: {err}");
+        assert_eq!(fs::read_to_string(&out).unwrap(), want, "{before:?}");
+    }
+}
+
+// sieve#87: the end of the file cannot be read, but the file can be written
+// rivet: verifies REQ-052
+#[cfg(unix)]
+#[test]
+fn an_output_file_that_can_only_be_written_still_gets_every_output() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tree("write-only");
+    let out = d.join("gh_out");
+    fs::write(&out, "version=1.2").unwrap();
+    let mode = |m| fs::set_permissions(&out, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o200);
+    let (code, err) = classify_gh(&d, &["a/src/lib.rs"], &[], &out);
+    mode(0o600);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        fs::read_to_string(&out).unwrap(),
+        "version=1.2\nrun_all=true\ncompared=paths\na=true\nb=true\n"
+    );
+}
+
+// sieve#88: a file system may refuse such a name (macOS does); then sieve must
+// say so and fail, never print the outputs instead
+// rivet: verifies REQ-052
+#[cfg(unix)]
+#[test]
+fn an_output_path_that_is_not_utf8_is_written_or_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = tree("not-utf8");
+    let out = d.join(std::ffi::OsStr::from_bytes(b"out\xff"));
+    let o = Command::new(BIN)
+        .args(["classify", "--config", "sieve.toml"])
+        .args(["--format", "github-output", "--paths", "a/src/lib.rs"])
+        .current_dir(&d)
+        .env_remove("GATE_PROBE_FILES")
+        .env_remove("SIEVE_FAULT")
+        .env("GITHUB_OUTPUT", &out)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(!stdout.contains("run_all="), "outputs on stdout: {stdout}");
+    // whether this file system takes the name, found out without sieve
+    let probe = d.join(std::ffi::OsStr::from_bytes(b"probe\xff"));
+    if fs::write(&probe, "").is_ok() {
+        assert_eq!(o.status.code(), Some(0), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            "run_all=true\ncompared=paths\na=true\nb=true\n"
+        );
+    } else {
+        assert_eq!(o.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains("cannot write GITHUB_OUTPUT"), "{stderr}");
+    }
+}

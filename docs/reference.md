@@ -56,11 +56,15 @@ job when a sieve output is empty and when the classify job failed. The form in
 missing, and that can happen although sieve exits 0:
 
 - the class the job asks for is not in the config sieve reads;
-- an earlier command in the same step wrote to `$GITHUB_OUTPUT` without a line end;
-- `--format github-output` is missing, or the path in `$GITHUB_OUTPUT` is not UTF-8.
+- `--format github-output` is missing;
+- up to v0.6.0: an earlier command in the same step wrote to `$GITHUB_OUTPUT`
+  without a line end, or the path in `$GITHUB_OUTPUT` is not UTF-8.
 
 `sieve check-workflows` refuses another form, and an output that is not the
 job's own, but only for the required checks in `.github/required-contexts.txt`.
+After v0.6.0 it also names every other job that reads an output of sieve, and
+warns if that job's condition has another form. A warning doesn't change the exit
+code.
 
 The reason is that sieve could skip a job although the change affected it, and the
 last review before v0.6.0 still found such a case: cargo reads the manifests of
@@ -308,7 +312,11 @@ mistakes, not a proof. It does not see:
   Python step, a program or folder taken from a YAML anchor, `default-members`;
 - a required job or never-skip job that has no steps or only prints something, or
   a matrix or strategy that is one expression;
-- a step of the classifier job that replaces the `sieve` program or the config.
+- a step of the classifier job that replaces the `sieve` program or the config;
+- a job outside the required checks that gets an output of sieve through another
+  job or a called workflow, not through `needs.<classify job>`;
+- a step of the classify job itself whose `if:` reads `steps.<id>.outputs`, when
+  that job is not a required check.
 
 It prints `may not run` for a step whose `if:` depends on the event or the
 matrix, and `never runs` for a constant false one. Read those lines. The test
