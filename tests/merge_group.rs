@@ -9,11 +9,11 @@ use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_sieve");
 
-const TOML_OFF: &str = "[class.a]\nhand = [\"a/\"]\n[class.b]\nhand = [\"b/\"]\n";
+const TOML_OFF: &str = "[class.a]\nhand = [\"a/\"]\nnot_read = [\"b/\"]\n[class.b]\nhand = [\"b/\"]\nnot_read = [\"a/\"]\n";
 const TOML_ON: &str =
-    "[merge_group]\nclassify = true\n[class.a]\nhand = [\"a/\"]\n[class.b]\nhand = [\"b/\"]\n";
+    "[merge_group]\nclassify = true\n[class.a]\nhand = [\"a/\"]\nnot_read = [\"b/\"]\n[class.b]\nhand = [\"b/\"]\nnot_read = [\"a/\"]\n";
 const YAML_ON: &str =
-    "merge_group:\n  classify: true\nclass:\n  a:\n    hand: [\"a/\"]\n  b:\n    hand: [\"b/\"]\n";
+    "merge_group:\n  classify: true\nclass:\n  a:\n    hand: [\"a/\"]\n    not_read: [\"b/\"]\n  b:\n    hand: [\"b/\"]\n    not_read: [\"a/\"]\n";
 
 fn git(d: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
@@ -96,15 +96,15 @@ fn classify(d: &Path, cfg: &str, event: &str, base: Option<&str>) -> (serde_json
 }
 
 fn narrowed_to_a(v: &serde_json::Value) {
-    assert_eq!(v["run_all"], false, "{v}");
-    assert_eq!(v["classes"]["a"], true, "{v}");
-    assert_eq!(v["classes"]["b"], false, "{v}");
+    assert_eq!(v["report"]["run_all"], false, "{v}");
+    assert_eq!(v["report"]["classes"]["a"], true, "{v}");
+    assert_eq!(v["report"]["classes"]["b"], false, "{v}");
 }
 
 fn everything(v: &serde_json::Value, why: &str) {
-    assert_eq!(v["run_all"], true, "{v}");
+    assert_eq!(v["report"]["run_all"], true, "{v}");
     assert!(
-        v["classes"]
+        v["report"]["classes"]
             .as_object()
             .unwrap()
             .values()
@@ -112,7 +112,7 @@ fn everything(v: &serde_json::Value, why: &str) {
         "{v}"
     );
     assert!(
-        v["reason"].as_str().unwrap_or("").contains(why),
+        v["report"]["reason"].as_str().unwrap_or("").contains(why),
         "want `{why}` in {v}"
     );
 }
@@ -151,7 +151,7 @@ fn every_fail_open_path_holds_with_the_opt_in() {
     );
     everything(
         &classify(&d, "sieve.toml", "merge_group", Some(&zero)).0,
-        "git diff failed",
+        "cannot compare",
     );
     // push to the default branch keeps running everything
     everything(

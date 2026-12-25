@@ -65,6 +65,7 @@ artifacts:
       category: functional
       review: 'cold review 2026-11-18 by a fresh-context reviewer (subagent, not the author): 3 false-skip classes reproduced with the built binary, fixed in 32a87f1 with regression tests (tests/review_cases.rs); no re-review after the fix yet'
     links:
+      - {type: constraint-satisfies, target: CC-001}
       - {type: constraint-satisfies, target: SC-003}
 
   - id: REQ-005
@@ -118,6 +119,7 @@ artifacts:
       category: functional
       review: 'cold review 2026-11-18 by a fresh-context reviewer (subagent, not the author): 3 false-skip classes reproduced with the built binary, fixed in 32a87f1 with regression tests (tests/review_cases.rs); no re-review after the fix yet'
     links:
+      - {type: constraint-satisfies, target: CC-001}
       - {type: constraint-satisfies, target: SC-003}
 
   - id: REQ-008
@@ -535,7 +537,7 @@ artifacts:
   - id: REQ-030
     type: requirement
     title: A change confined to one leaf workflow selects only that workflow's job classes
-    status: implemented
+    status: deprecated
     release: v0.3.0
     description: "Narrows the run-all rule for .github/ (amends REQ-005 and SSC-003; owner approved in the option dialog of 2026-11-20). Opt-in with [workflows] scope_leaf_edits = true, git mode only (the merge-base version is read through gix). A modification of one file directly under .github/workflows/ selects the classes read by the classifier if: of the changed and added jobs, every job that needs one of them (transitively) and every job those need. It still selects everything when: the file is added, deleted or reusable (on: workflow_call); anything outside jobs: changed; a job was removed; a job running sieve classify changed; a changed job changed if, needs, continue-on-error, strategy, uses or outputs, or a step's if/continue-on-error; a needs: entry is not exactly a job id; a step with continue-on-error changed; an affected job has a step if: reading a context other than github or runner, or a strategy computed from an expression; a job in the closure has an if: other than the exact classifier form or always()/!cancelled(); the file uses a YAML merge key; no job changed as parsed; or the adopter lists the file in [run_all]. Composite actions, reusable workflows, sieve.toml and anything else under .github/ select everything."
     fields: {priority: should, category: functional}
@@ -650,7 +652,7 @@ artifacts:
   - id: REQ-035
     type: requirement
     title: An unscopable edit to a workflow file without a classifier selects no class
-    status: implemented
+    status: deprecated
     release: v0.4.1
     description: >
       With scope_leaf_edits, a modified or added file directly under
@@ -684,7 +686,7 @@ artifacts:
   - id: REQ-036
     type: requirement
     title: A file GitHub's own services read runs no job unless a workflow or action names it
-    status: implemented
+    status: deprecated
     release: v0.4.1
     description: >
       With scope_leaf_edits, .github/dependabot.yml (or .yaml), CODEOWNERS,
@@ -726,7 +728,7 @@ artifacts:
   - id: REQ-038
     type: requirement
     title: A later run step rewrites a checkout path only when one command writes and names it
-    status: implemented
+    status: deprecated
     release: v0.4.4
     description: >
       sieve#41. For a local uses: resolved through an earlier same-repository
@@ -836,6 +838,8 @@ artifacts:
       - {type: satisfies, target: REQ-020}
       - {type: satisfies, target: REQ-021}
       - {type: satisfies, target: REQ-042}
+      - {type: satisfies, target: REQ-043}
+      - {type: satisfies, target: REQ-044}
 
   - id: FEAT-005
     type: feature
@@ -1041,8 +1045,9 @@ artifacts:
       With `merge_group: {classify: true}` in the config, sieve classify
       treats event merge_group like pull_request: it diffs the queue's base
       (merge_group.base_sha) against HEAD and selects the classes of the
-      changed paths. Without the key, merge_group selects everything, as
-      before. Every fail-open path stays: no base, an unreadable base or
+      changed paths. The base is the queue entry before this one, so this is
+      right only with the grouping strategy ALLGREEN (docs/reference.md).
+      Without the key, merge_group selects everything, as before. Every fail-open path stays: no base, an unreadable base or
       head, and an empty diff select everything, and push selects
       everything. check-workflows gate (c) accepts a classifier step whose
       BASE_SHA falls back to merge_group.base_sha only with the opt-in, and
@@ -1086,9 +1091,11 @@ artifacts:
     release: v0.6.0
     description: >
       In every log line sieve prints each character outside printable ASCII,
-      and `#` and `%`, as `?`. JSON on stdout keeps the exact value and
-      writes `##[` as `#\u0023[`, which parses to the same string. The only
-      workflow command sieve emits is its own `::warning::` for an internal
+      and `#` and `%`, as `?`, and a line never starts with `::`. JSON on
+      stdout keeps the exact value and writes `##[` as `#\u0023[`, which
+      parses to the same string. Usage errors and crash messages are log lines
+      too. The --record file uses the same escape and is not meant for a log.
+      The only workflow command sieve emits is its own `::warning::` for an internal
       failure.
     fields:
       priority: should
@@ -1096,10 +1103,217 @@ artifacts:
       verification-criteria: >
         A changed path containing `##[error]` appears in the classify and
         review output without `##[`, in text and in JSON, and the parsed JSON
-        holds the exact path.
-      review: author-verified only (tests/cli.rs, tests/review.rs); no independent review yet
+        holds the exact path. The same holds for an error message of each
+        subcommand and for a crash message, and no source file prints except
+        through src/log.rs or a listed fixed text (tests/log_output.rs).
+      review: two independent readers on 2026-12-23, one for the first change and one for the follow-up; the fixes for the second reader are author-verified
     links:
+      - {type: satisfies, target: SSC-005}
       - {type: satisfies, target: REQ-020}
+
+  - id: REQ-043
+    type: requirement
+    title: A YAML file nested too deep is an error, not a crash
+    status: implemented
+    release: v0.6.0
+    description: >
+      sieve checks how deep a configuration or workflow file nests before it
+      parses it, aliases included, and treats more than 500 levels as an
+      unreadable file. The parser recurses per level, and a stack overflow
+      would end sieve without a verdict.
+    fields:
+      priority: should
+      category: functional
+      verification-criteria: >
+        For each way the parser recurses, a file past the limit gives exit 2 as
+        sieve.yaml, a failed gate in check-workflows and run_all in classify as a
+        workflow, never an abort; the deepest accepted file does not overflow;
+        and no other source file calls the parser (tests/deep_yaml.rs,
+        tests/leaf_scope.rs, src/yaml.rs).
+      review: author-verified only
+    links:
+      - {type: constraint-satisfies, target: SC-002}
+      - {type: constraint-satisfies, target: CC-002}
+      - {type: satisfies, target: REQ-020}
+
+  - id: REQ-044
+    type: requirement
+    title: A link can neither replace the config nor bring a file from outside the repository into sieve
+    status: implemented
+    release: v0.6.0
+    description: >
+      sieve refuses a config, a required-contexts file or a workflow file that
+      is a link or lies in a linked directory: a linked config is an error, exit
+      2, so every gated job runs. Any other repository file is read through a
+      link only when the target is inside the repository and not in .git, and
+      only when it is a regular file. sieve review treats a changed link as an
+      error, which gives owner-review.
+    fields:
+      priority: must
+      category: functional
+      verification-criteria: >
+        A pull request that turns the config into a link, to a new file or to
+        one already on the base branch, never gets a class reported false; no
+        text of a file outside the repository or in .git is printed; a pipe
+        behind a link does not hang classify (tests/links.rs).
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SSC-003}
+      - {type: satisfies, target: SSC-006}
+
+  - id: REQ-045
+    type: requirement
+    title: The graph names or refuses every usual written form of an input
+    status: implemented
+    release: v0.6.0
+    description: >
+      The forms listed under "What a class's inputs are derived from" in
+      docs/reference.md are followed however they are written (any bracket, raw
+      or escaped string, renamed macro, target of another Bazel package,
+      replaced crate). A form sieve sees but cannot follow leaves the class
+      unresolved, so it always runs. A long chain of packages does not end the
+      program.
+    fields:
+      priority: must
+      category: functional
+      verification-criteria: >
+        For each form a change to the input selects the class even when its
+        not_read list covers the file, and a change to an unrelated file of the
+        same directory does not (tests/missed_inputs.rs and inputs_the_fifth_reader_found in
+        tests/second_reader.rs); every row was red before the change, except
+        the plain forms kept as controls.
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SC-003}
+
+  - id: REQ-046
+    type: requirement
+    title: A check that cannot tell refuses, it does not pass
+    status: implemented
+    release: v0.6.0
+    description: >
+      check-workflows, equivalence, check-graph --depinfo, observe and review
+      do not pass a setup, a value or a report they cannot read or that does
+      not cover what they were asked.
+    fields:
+      priority: must
+      category: functional
+      verification-criteria: >
+        Each row of tests/false_passes.rs and of the workflow table in
+        tests/second_reader.rs changes one thing in a setup that passes, and
+        must not pass.
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SC-003}
+      - {type: satisfies, target: SC-004}
+
+  - id: REQ-050
+    type: requirement
+    title: A skip rests on the two commits alone
+    status: implemented
+    release: v0.6.0
+    description: >
+      In git mode the changed paths are the differences between the trees of base
+      and head. The config and every file the graph reads are the head's raw
+      objects, each checked against its name and written into a new folder. The
+      working folder, the index, attributes, filters, replacement objects, the
+      user's settings and git's environment variables take no part. An object
+      that is missing, a config that is not a plain file of the head, and names
+      that one disk takes for equal select every class; a link, a submodule or an
+      entry of unknown kind, or a .gitattributes that sets a filter, selects
+      every class with a graph. A path list is
+      for tests, and the output says which of the two was compared. Replaces
+      the proof that the disk is the head (REQ-049, never released), which the
+      eighth reader broke in six ways.
+    fields:
+      priority: must
+      category: functional
+      verification-criteria: >
+        tests/commits.rs disturbs the working folder, the settings and the
+        environment in the reader's seven ways and more; the verdict stays the
+        same, whether the class runs or not. Every test there fails on the
+        version before. tests/random_changes.rs does the same to random
+        repositories and judges each skip without sieve's code.
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SC-003}
+      - {type: satisfies, target: SC-004}
+
+  - id: REQ-048
+    type: requirement
+    title: A file that is gone, or a limit that is reached, runs the job
+    status: implemented
+    release: v0.6.0
+    description: >
+      A changed file that no longer exists after the change (deleted, or the
+      old name of a renamed one) selects every class that has a build graph,
+      unless it is inert: the graph of the head has nothing left to follow. A
+      name beyond ASCII does the same, because two spellings can open one file.
+      The graph walk has a limit on time, on file size and on the names it
+      keeps; when one is reached, the classes concerned run.
+    fields:
+      priority: must
+      category: functional
+      verification-criteria: >
+        Deleting or renaming an input of every form the sixth reader named
+        selects the class (tests/second_reader.rs); each was skipped before.
+        A walk without time left selects everything. Every skip in a fixture of
+        all file kinds meets the conditions listed in docs/reference.md, checked
+        without sieve's own code.
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SC-003}
+      - {type: satisfies, target: SC-004}
+
+  - id: REQ-047
+    type: requirement
+    title: A class is skipped only for files its own list names
+    status: implemented
+    release: v0.6.0
+    description: >
+      classify leaves a class unselected only if every changed path is inert or
+      on the class's not_read list, and its graph claims none of them. This
+      replaces the rule that an unnamed .md or LICENSE file selects nothing.
+      check-graph (control not-read) fails when an entry covers a file the
+      graph shows the class reads, or matches no tracked file. sieve unread
+      lists the files a job leaves out and, with --copy, writes HEAD
+      without them to a new folder, so that a run of the job there shows a
+      wrong entry. It reads the git objects itself, starts no program and
+      changes nothing outside the folder it made.
+    fields:
+      priority: must
+      category: functional
+      verification-criteria: >
+        Every missed form the second reader found selects its class although the
+        graph does not follow it (tests/second_reader.rs), a document read by a
+        walk over its folder included. The corpus and every earlier test hold
+        with the lists written out. unread --copy refuses a folder that
+        exists, one inside the repository, and uncommitted changes, and leaves
+        the repository as it was.
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SC-003}
+
+  - id: REQ-051
+    type: requirement
+    title: No output of classify says that a job may be skipped
+    status: implemented
+    release: v0.6.0
+    description: >
+      Whatever the classifier finds, run_all and every class are true in the
+      GitHub outputs, in the JSON and in the record. There is no setting that
+      changes this. What the classifier would have selected stands only in the
+      JSON's report object, for reading and for the tests.
+    fields:
+      priority: must
+      category: functional
+      verification-criteria: >
+        tests/cli.rs (no_output_ever_says_skip) has a change for which the report
+        leaves a class out, and every output still says run. The corpus and the
+        random repositories check the same for each of their cases.
+      review: author-verified only
+    links:
+      - {type: satisfies, target: SC-003}
 
   - id: FEAT-012
     type: feature

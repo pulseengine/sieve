@@ -7,8 +7,9 @@
 //! 2 usage, 3 refused (unreadable input, or no gated job to judge).
 //!
 //! REQ-029: misses are reported as m of N, N being the jobs sieve would have
-//! skipped that concluded (success, failure, timed_out) in the full run; a
-//! skipped job that was cancelled or itself skipped is listed, not counted.
+//! skipped that concluded (success or a failure) in the full run; a skipped
+//! job that was cancelled or itself skipped is listed, not counted. When no
+//! skipped job concluded, or one has no result at all, observe refuses.
 //! With a consumer cost table the saving is an ESTIMATE by construction:
 //! each skipped job's median cost, summed; a job without a cost is listed,
 //! never counted as zero. The table also says whether a skipped job still
@@ -18,27 +19,47 @@ use crate::config::Config;
 use serde_json::{json, Value};
 use std::process::ExitCode;
 
-/// A job conclusion that means the job found a problem.
-fn failed(conclusion: &str) -> bool {
-    matches!(conclusion, "failure" | "timed_out")
+/// A conclusion that says nothing about what the job would have found.
+fn undecided(conclusion: &str) -> bool {
+    let c = [
+        "",
+        "cancelled",
+        "skipped",
+        "neutral",
+        "stale",
+        "action_required",
+    ];
+    c.contains(&conclusion)
 }
 
-/// A conclusion that lets the full run stand in for the skipped job.
-fn concluded(conclusion: &str) -> bool {
-    matches!(conclusion, "success" | "failure" | "timed_out")
+/// A job conclusion that means the job found a problem: any word that is not
+/// known to mean something else.
+fn failed(conclusion: &str) -> bool {
+    conclusion != "success" && !undecided(conclusion)
 }
 
 /// A map entry for a job name, allowing a matrix suffix
 /// ("Test (ubuntu-24.04)" matches "Test").
 fn by_job<'a, V>(map: &'a std::collections::BTreeMap<String, V>, name: &str) -> Option<&'a V> {
     map.get(name).or_else(|| {
-        let base = name.split_once(" (").map(|(b, _)| b)?;
-        map.get(base)
+        // `Build (linux)` is a row of `Build`; in `ci / Build` either part, the
+        // calling job or the called one, may be on the map
+        let plain = |n: &str| map.get(n.split_once(" (").map_or(n, |(b, _)| b));
+        plain(name).or_else(|| {
+            name.split(" / ")
+                .find_map(|p| map.get(p).or_else(|| plain(p)))
+        })
     })
 }
 
-fn classes_of<'a>(cfg: &'a Config, name: &str) -> Option<&'a Vec<String>> {
-    by_job(&cfg.workflows.job_outputs, name)
+/// The classes of each entry of the map this job can belong to: in `ci / Build`
+/// the calling job and the called one may both be there.
+fn classes_of<'a>(cfg: &'a Config, name: &str) -> Vec<&'a Vec<String>> {
+    let map = &cfg.workflows.job_outputs;
+    match map.get(name) {
+        Some(c) => vec![c],
+        None => name.split(" / ").filter_map(|p| by_job(map, p)).collect(),
+    }
 }
 
 struct Costs {
@@ -125,7 +146,47 @@ pub fn cmd(
             return ExitCode::from(3);
         }
     };
+    // one page of the jobs API is not the run
+    if r.get("total_count")
+        .is_some_and(|n| n.as_u64() != Some(jobs.len() as u64))
+    {
+        crate::log::err!(
+            "sieve observe: refused: {rp} holds {} of {} jobs; fetch every page",
+            jobs.len(),
+            r["total_count"]
+        );
+        return ExitCode::from(3);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    let broken = jobs.iter().find_map(|j| {
+        let known = |c: &Value| c.is_string() || c.is_null();
+        if !j["name"].is_string() || !j.get("conclusion").is_some_and(known) {
+            Some("an entry without a name or a conclusion")
+        } else if j.get("id").is_some_and(|i| !ids.insert(i.to_string())) {
+            Some("the same job twice; fetch every page once")
+        } else {
+            None
+        }
+    });
+    if let Some(why) = broken {
+        crate::log::err!("sieve observe: refused: {rp} holds {why}");
+        return ExitCode::from(3);
+    }
     let run_all = v["run_all"] == true;
+    // A class the verdict does not name would count as selected and hide a miss.
+    let missing = cfg
+        .workflows
+        .job_outputs
+        .values()
+        .flatten()
+        .find(|c| !v["classes"][c.as_str()].is_boolean());
+    if !v["run_all"].is_boolean() || missing.is_some() {
+        crate::log::err!(
+            "sieve observe: refused: {vp} has no {}",
+            missing.map_or("run_all".to_string(), |c| format!("verdict for class {c}"))
+        );
+        return ExitCode::from(3);
+    }
     let selected = |c: &str| v["classes"].get(c).and_then(Value::as_bool).unwrap_or(true);
     let (mut gated, mut gated_failed, mut failed_total) = (0usize, 0usize, 0usize);
     let mut misses = Vec::new();
@@ -133,19 +194,22 @@ pub fn cmd(
     let mut saved = 0.0f64;
     for j in &jobs {
         let name = j["name"].as_str().unwrap_or("");
-        let concl = j["conclusion"].as_str().unwrap_or("");
+        // the REST API writes `failure`, GraphQL and gh `FAILURE`
+        let concl = &j["conclusion"].as_str().unwrap_or("").to_ascii_lowercase()[..];
         let is_failed = failed(concl);
         failed_total += usize::from(is_failed);
-        let Some(classes) = classes_of(cfg, name) else {
-            continue;
-        }; // ungated: it ran anyway
+        let entries = classes_of(cfg, name);
+        if entries.is_empty() {
+            continue; // ungated: it ran anyway
+        }
         gated += 1;
         gated_failed += usize::from(is_failed);
-        let would_skip = !run_all && classes.iter().all(|c| !selected(c));
+        let would_skip = !run_all && entries.iter().any(|e| e.iter().all(|c| !selected(c)));
+        let classes: Vec<&String> = entries.into_iter().flatten().collect();
         if !would_skip {
             continue;
         }
-        if !concluded(concl) {
+        if undecided(concl) {
             uncompared.push(json!({"job": name, "conclusion": concl}));
             continue;
         }
@@ -160,7 +224,30 @@ pub fn cmd(
             misses.push(json!({"job": name, "conclusion": concl, "classes": classes}));
         }
     }
-    let refused = gated == 0;
+    // `Build` of the map also stands for the rows `Build (linux)`
+    let absent: Vec<&String> = cfg
+        .workflows
+        .job_outputs
+        .keys()
+        .filter(|k| {
+            !jobs.iter().any(|j| {
+                let n = j["name"].as_str().unwrap_or("");
+                n.split(" / ")
+                    .any(|p| p == k.as_str() || p.starts_with(&format!("{k} (")))
+                    || n == k.as_str()
+            })
+        })
+        .collect();
+    let skips = |k: &str| !run_all && cfg.workflows.job_outputs[k].iter().all(|c| !selected(c));
+    let refused = if gated == 0 {
+        Some("no job matches [workflows.job_outputs]")
+    } else if absent.iter().any(|k| skips(k)) {
+        Some("a job sieve would have skipped has no result")
+    } else if compared == 0 && !uncompared.is_empty() {
+        Some("no job sieve would have skipped has concluded")
+    } else {
+        None
+    };
     if format == "json" {
         let out = json!({
             "schema": crate::OBSERVE_SCHEMA,
@@ -170,15 +257,19 @@ pub fn cmd(
             "failed_jobs": failed_total,
             "gated_failed_jobs": gated_failed,
             "misses": misses,
+            "jobs_without_result": absent,
             "compared_skipped_jobs": compared,
             "uncompared_skipped_jobs": uncompared,
             "estimated_saved_runner_minutes": costs.as_ref().map(|_| saved),
             "uncosted_skipped_jobs": uncosted,
             "skipped_jobs_run_before_merge": costs.as_ref().map(|c| c.merge_queue),
-            "refused": refused,
+            "refused": refused.is_some(),
         });
         println!("{}", crate::log::json(&out));
     } else {
+        for a in &absent {
+            crate::log::out!("  no result for {a}: not compared");
+        }
         for m in &misses {
             crate::log::out!(
                 "  MISS {} ({}): sieve selected none of {}",
@@ -203,17 +294,13 @@ pub fn cmd(
             misses.len(),
             compared,
             uncompared.len(),
-            if refused {
-                "; refused: no job matches [workflows.job_outputs]"
-            } else {
-                ""
-            }
+            refused.map_or(String::new(), |why| format!("; refused: {why}"))
         );
     }
-    if refused {
-        ExitCode::from(3)
-    } else if !misses.is_empty() {
+    if !misses.is_empty() {
         ExitCode::from(1)
+    } else if refused.is_some() {
+        ExitCode::from(3)
     } else {
         ExitCode::SUCCESS
     }

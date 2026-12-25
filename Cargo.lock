@@ -1518,12 +1518,13 @@ dependencies = [
 
 [[package]]
 name = "sieve"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aho-corasick",
  "gix",
  "regex",
  "rivet-yaml",
+ "rustix",
  "serde_json",
  "sha2",
  "toml",

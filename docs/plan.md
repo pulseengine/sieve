@@ -328,3 +328,106 @@ rivet validate pass on main 1a66cfa and on #54's head d4f2bae.
 - README rewritten as a front page; the full reference moved to
   docs/reference.md, and a replay of gale's last 50 merged pull requests is
   in docs/replay-gale-2026-12-04.md.
+
+## v0.6.0 (prepared 2026-12-24)
+
+Security fix: update to v0.6.0. **This version never says skip.**
+
+Affected: sieve v0.1.0 to v0.5.0.
+
+1. sieve can skip a job although the change affects it. No attacker is needed. Two known causes, both shown with all twelve affected versions:
+   - a file the job reads was deleted or renamed, and it belonged to another class;
+   - another package of the same cargo workspace changed its `Cargo.toml`. cargo picks shared dependencies for the whole workspace, so that can break a package that did not change. It shows when `Cargo.lock` is not committed.
+
+   There are other forms of an input that sieve does not see. The list is in docs/reference.md, "Known limits".
+2. A pull request could skip jobs on purpose. Someone who can open a pull request could replace the sieve config, or a file sieve reads, with a link, and jobs that should have run were skipped. A skipped job counts as passed.
+3. A crafted file name could pass commands to the GitHub Actions runner through sieve's CI log: forge error or warning annotations, hide later log output, make the classify step fail, or drop a job output.
+
+What to do: update to v0.6.0. sieve then says run for every job. Check each job condition: it must also run the job when a sieve output is empty and when the classify job failed (`!= 'false'`, not `== 'true'`). The form to use is in docs/reference.md. `sieve check-workflows` checks this, but only for the required checks in `.github/required-contexts.txt`.
+
+If you can't update yet, make sieve say run for every job: add this to `sieve.toml` (tested with all twelve affected versions, for both causes):
+
+```toml
+[run_all]
+prefixes = [""]
+```
+
+It does not protect against 2 and 3. `sieve check-graph` can fail with it; if you run that check, switch it off until you have updated.
+
+Then look at merged pull requests in which a job was skipped: did it pass on the main branch afterwards? Look first at those that deleted or renamed files, changed a `Cargo.toml` or turned a file into a link.
+
+Visible changes: CI takes as long as without sieve. In log lines, `#`, `%` and characters outside printable ASCII now print as `?`. The JSON output still gives the exact path.
+
+- The JSON has a new object `report`: what sieve would have selected. It is for
+  reading; no job may be skipped by it (REQ-051, DD-014). The points below about
+  classes and lists describe how that report is calculated.
+- **The report leaves out less until you list what a job doesn't read.** A job is now
+  left out only for files on its class's `not_read` list or on `[inert]`. Before,
+  a claim by another class was enough. A `.md` file needs a list entry too.
+  See "When a class is skipped" in docs/reference.md (REQ-047, DD-012).
+- `sieve unread --class <name> --copy <new folder>` makes a copy of the repository
+  without the files a job says it doesn't read. Run the job there; if it fails,
+  the list is wrong.
+- The six conditions for a skip are listed in docs/reference.md, "When a class is
+  skipped"; everything else runs. What sieve doesn't see is under "Known limits".
+- A deleted or renamed file, a file name beyond ASCII and a graph that takes too
+  long run the jobs (REQ-048). Names that differ only in upper and lower case
+  count as equal, because macOS and Windows open either. CI on Linux is the first
+  proof of that part and has to be green before the tag.
+- With `--base` sieve reads the two commits and nothing else. The config and the
+  files come from the head's objects, not from the working folder, so an unclean
+  or incomplete checkout, line-end settings and filters change nothing
+  (REQ-050). An invalid config on disk still ends sieve with exit 2.
+- `--head` can be any commit; it need not be checked out. The changed files are the
+  differences between the two trees, no longer between the merge base and the head.
+- A link, a submodule or a `.gitattributes` with a filter (Git LFS) anywhere in the
+  repository makes every class with a build graph run. No setting for fetching submodules is needed.
+- Path lists (`--paths`, `--paths-file`, `GATE_PROBE_FILES`, and with them the WASI
+  component) are for tests, not for deciding whether a job runs. Every output has
+  a new field `compared`: `commits`, `paths` or `nothing`. No class can have that
+  name. `GATE_PROBE_FILES` together with `--base` is an error.
+- `tests/random_changes.rs` classifies random repositories and checks every skip
+  without sieve's code: 40 in CI, 3000 every night with a new seed. It also
+  disturbs the working folder, the settings and the environment, and the
+  output has to stay the same.
+- A `[run_all]`, `[inert]`, `hand` or `not_read` entry in a form that can match
+  nothing (`./tools/`, `/tools/`, `docs//`, `docs/*`) is an error, and the names that
+  run everything count in any upper and lower case.
+- Every change under `.github/` runs everything. `scope_leaf_edits` is removed
+  (DD-013): `true` and `false` are accepted and do nothing, another value is an
+  error. A classify step no longer needs the history with blobs for it.
+- check-workflows, check-graph, equivalence, observe and review refuse more
+  setups they cannot read or compare (REQ-046). A check that was green can turn
+  red after the update without a change on your side.
+- Class names that differ only by case are an error.
+- Merge queue runs can be classified (#78, REQ-041): with
+  `[merge_group] classify = true`, `sieve classify` diffs the queue's base
+  against HEAD. Without the key a merge_group run selects everything, as before. Use it
+  only with a queue that merges non-failing entries only (`ALLGREEN`).
+- `sieve.yaml` (YAML 1.2) is read as well as `sieve.toml`, with the same keys
+  (#78, DD-010). When both exist, `sieve.yaml` is read and a note names the
+  ignored file. The next release drops `sieve.toml`. Review rule R2 covers both
+  (#81).
+- Log text changes (REQ-042, #84): see the security fix above. A script that
+  matches sieve's log text may need a change, and the `--record` file writes
+  `##[` with the same escape as the JSON on stdout.
+- A YAML file nested more than 500 levels deep is an error; before, it crashed
+  sieve (REQ-043).
+- `sieve review-gate` counts every push of the head across the repository
+  (#82), so a branch created at its head commit no longer blocks.
+- Fixes: a macro or `#[path]` inside a string literal is not a call (#76), and
+  check-workflows expands a matrix axis written
+  `cond && fromJSON(A) || fromJSON(B)` (#77).
+- Dependencies: serde_json 1.0.157 (#69), serde 1.0.230 (#70), wasmtime 51.0.2
+  (#80), covalent layer 2026.12.5 (#79). rust-version is 1.95 (#73).
+
+## v0.7.0 (planned)
+
+- **sieve checks the proof of a `not_read` entry itself.** Today it is a duty of
+  the repository (docs/reference.md, "Before a class gets a `not_read` list").
+  Planned: the entry names its proof (commit, date, job, result, and a digest of
+  the job's definition and command). When the digest no longer fits, the entry is
+  void and the job runs.
+- **Wrong skips are counted.** The nightly run of everything on main is compared
+  with what sieve skipped on the pull requests; one wrong skip turns skipping
+  off in that repository until it is explained.

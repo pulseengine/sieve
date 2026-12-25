@@ -21,7 +21,7 @@ fn tree(name: &str) -> PathBuf {
     fs::write(d.join("README.md"), "# r\n").unwrap();
     fs::write(
         d.join("sieve.toml"),
-        "[class.a]\ncargo = [\"a/Cargo.toml\"]\n[class.b]\nhand = [\"b/\"]\n",
+        "[class.a]\ncargo = [\"a/Cargo.toml\"]\nnot_read = [\"b/\", \"README.md\"]\n[class.b]\nhand = [\"b/\"]\nnot_read = [\"a/\", \"README.md\"]\n",
     )
     .unwrap();
     d
@@ -56,10 +56,27 @@ fn a_classified_change_selects_only_its_class() {
     let d = tree("plain");
     let (code, v, _) = classify(&d, &["a/src/lib.rs"], &[]);
     assert_eq!(code, Some(0));
-    assert_eq!(v["run_all"], false);
-    assert_eq!(v["classes"]["a"], true);
-    assert_eq!(v["classes"]["b"], false);
+    assert_eq!(v["report"]["run_all"], false);
+    assert_eq!(v["report"]["classes"]["a"], true);
+    assert_eq!(v["report"]["classes"]["b"], false);
     assert!(v["inputs_hash"].as_str().is_some_and(|h| h.len() == 64));
+}
+
+// rivet: verifies REQ-051
+#[test]
+fn no_output_ever_says_skip() {
+    let d = tree("no-skip");
+    let (_, v, _) = classify(&d, &["a/src/lib.rs"], &[]);
+    // the classifier itself would skip b, and only the report says so
+    assert_eq!(v["report"]["classes"]["b"], false, "control: {v}");
+    assert_eq!(v["run_all"], true, "{v}");
+    assert_eq!(v["reason"], "this version of sieve skips nothing");
+    assert_eq!(v["classes"], serde_json::json!({"a": true, "b": true}));
+    let out = d.join("gh_out");
+    let (code, err) = classify_gh(&d, &["a/src/lib.rs"], &["--explain"], &out);
+    assert_eq!(code, Some(0), "{err}");
+    let body = fs::read_to_string(&out).unwrap();
+    assert_eq!(body, "run_all=true\ncompared=paths\na=true\nb=true\n");
 }
 
 // rivet: verifies REQ-003
@@ -68,13 +85,16 @@ fn a_panic_selects_everything_with_an_internal_reason_and_a_warning() {
     let d = tree("panic");
     let (code, v, stderr) = classify(&d, &["a/src/lib.rs"], &[("SIEVE_FAULT", "panic")]);
     assert_eq!(code, Some(0));
-    assert_eq!(v["run_all"], true);
-    assert_eq!(v["classes"]["a"], true);
-    assert_eq!(v["classes"]["b"], true);
+    assert_eq!(v["report"]["run_all"], true);
+    assert_eq!(v["report"]["classes"]["a"], true);
+    assert_eq!(v["report"]["classes"]["b"], true);
     assert!(
-        v["reason"].as_str().unwrap().starts_with("internal:"),
+        v["report"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("internal:"),
         "{}",
-        v["reason"]
+        v["report"]["reason"]
     );
     assert!(stderr.contains("::warning"), "{stderr}");
 }
@@ -84,8 +104,8 @@ fn a_panic_selects_everything_with_an_internal_reason_and_a_warning() {
 fn a_github_path_is_a_path_reason_not_internal() {
     let d = tree("github");
     let (_, v, stderr) = classify(&d, &[".github/workflows/ci.yml"], &[]);
-    assert_eq!(v["run_all"], true);
-    let r = v["reason"].as_str().unwrap();
+    assert_eq!(v["report"]["run_all"], true);
+    let r = v["report"]["reason"].as_str().unwrap();
     assert!(
         r.starts_with("run-all path:") && !r.starts_with("internal:"),
         "{r}"
@@ -98,7 +118,7 @@ fn a_github_path_is_a_path_reason_not_internal() {
 fn the_config_file_itself_runs_everything() {
     let d = tree("selfconfig");
     let (_, v, _) = classify(&d, &["sieve.toml"], &[]);
-    assert_eq!(v["run_all"], true);
+    assert_eq!(v["report"]["run_all"], true);
 }
 
 // rivet: verifies REQ-005
@@ -106,7 +126,7 @@ fn the_config_file_itself_runs_everything() {
 fn nested_cargo_dir_runs_everything() {
     let d = tree("dotcargo");
     let (_, v, _) = classify(&d, &["a/.cargo/config.toml"], &[]);
-    assert_eq!(v["run_all"], true);
+    assert_eq!(v["report"]["run_all"], true);
 }
 
 // rivet: verifies REQ-003
@@ -156,7 +176,7 @@ fn a_path_with_a_control_character_runs_everything_and_cannot_forge_a_command() 
     let d = tree("ctrl");
     let p = "a/x\r::error::forged.rs";
     let (_, v, stderr) = classify(&d, &[p], &[]);
-    assert_eq!(v["run_all"], true);
+    assert_eq!(v["report"]["run_all"], true);
     assert!(!stderr.contains("\r"), "raw CR reached the log: {stderr:?}");
     assert!(
         !stderr.lines().any(|l| l.starts_with("::error")),
@@ -177,7 +197,7 @@ fn toolchain_pins_dep_info_cannot_see_run_everything() {
         "b/Cargo.lock",
     ] {
         let (_, v, _) = classify(&d, &[p], &[]);
-        assert_eq!(v["run_all"], true, "{p} must select everything");
+        assert_eq!(v["report"]["run_all"], true, "{p} must select everything");
     }
 }
 
@@ -193,7 +213,10 @@ fn an_unresolved_input_is_in_the_json_with_a_code() {
     .unwrap();
     let (code, v, _) = classify(&d, &["README.md"], &[]);
     assert_eq!(code, Some(0));
-    assert_eq!(v["classes"]["a"], true, "an unresolved class always runs");
+    assert_eq!(
+        v["report"]["classes"]["a"], true,
+        "an unresolved class always runs"
+    );
     let u = &v["unresolved"]["a"][0];
     assert_eq!(u["code"], "include-unresolved", "{v}");
     assert!(u["input"].as_str().unwrap().contains("a/src/lib.rs"), "{u}");
@@ -310,13 +333,13 @@ fn paths_mode_reads_the_index_when_there_is_one_and_walks_only_without_git() {
     fs::write(d.join("untracked-notes.txt"), "see README.md").unwrap();
     let (_, v, _) = classify(&d, &["README.md"], &[]);
     assert_eq!(
-        v["run_all"], false,
+        v["report"]["run_all"], false,
         "with a repository, untracked files are not read: {v}"
     );
     fs::remove_dir_all(d.join(".git")).unwrap();
     let (_, v, _) = classify(&d, &["README.md"], &[]);
     assert_eq!(
-        v["run_all"], true,
+        v["report"]["run_all"], true,
         "without .git the walk reads it and the doc is not docs-only: {v}"
     );
 }
@@ -360,14 +383,14 @@ fn record_writes_the_json_verdict_in_the_same_call_as_the_outputs() {
     assert_eq!(code, Some(0), "{err}");
     let body = fs::read_to_string(&out).unwrap();
     assert!(
-        body.contains("run_all=false\n") && body.contains("a=true\n") && body.contains("b=false\n"),
+        body == "run_all=true\ncompared=paths\na=true\nb=true\n",
         "{body}"
     );
     let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&rec).unwrap()).unwrap();
     assert_eq!(v["schema"], "sieve.classify.v1");
-    assert_eq!(v["run_all"], false);
-    assert_eq!(v["classes"]["a"], true);
-    assert_eq!(v["classes"]["b"], false);
+    assert_eq!(v["report"]["run_all"], false);
+    assert_eq!(v["report"]["classes"]["a"], true);
+    assert_eq!(v["report"]["classes"]["b"], false);
     assert!(v["explain"]["a"].is_array(), "{v}");
     assert!(v.get("unresolved").is_some(), "{v}");
 }
@@ -400,7 +423,7 @@ fn check_graph_fails_a_hand_entry_that_matches_no_tracked_file() {
     // class b's hand = ["b/"] has no b/ in the tree; class c mixes a live and a dead entry
     fs::write(
         d.join("sieve.toml"),
-        "[class.a]\ncargo = [\"a/Cargo.toml\"]\n[class.b]\nhand = [\"b/\"]\n[class.c]\nhand = [\"README.md\", \"gone/\"]\n",
+        "[class.a]\ncargo = [\"a/Cargo.toml\"]\nnot_read = [\"b/\", \"README.md\"]\n[class.b]\nhand = [\"b/\"]\nnot_read = [\"a/\", \"README.md\"]\n[class.c]\nhand = [\"README.md\", \"gone/\"]\n",
     )
     .unwrap();
     for args in [
@@ -447,75 +470,6 @@ fn check_graph_fails_a_hand_entry_that_matches_no_tracked_file() {
         "{out}"
     );
     assert!(!out.contains("`README.md` matches no"), "{out}");
-}
-
-// rivet: verifies REQ-034
-#[test]
-fn a_github_claim_counts_for_check_graph_under_scope_leaf_edits() {
-    let d = tree("github-claim");
-    fs::create_dir_all(d.join(".github/workflows")).unwrap();
-    fs::write(
-        d.join(".github/workflows/ci.yml"),
-        "on: pull_request\njobs: {}\n",
-    )
-    .unwrap();
-    let cfg = |scoped: bool| {
-        format!(
-            "[class.a]\ncargo = [\"a/Cargo.toml\"]\n[class.github]\nhand = [\".github/\"]\n{}",
-            if scoped {
-                "[workflows]\nscope_leaf_edits = true\n"
-            } else {
-                ""
-            }
-        )
-    };
-    for args in [
-        &["init", "-q"][..],
-        &["add", "-A"][..],
-        &["commit", "-q", "-m", "x"][..],
-    ] {
-        let o = Command::new("git")
-            .args([
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "user.name=t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&d)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "git {args:?}");
-    }
-    let run = |scoped: bool| {
-        fs::write(d.join("sieve.toml"), cfg(scoped)).unwrap();
-        Command::new(BIN)
-            .args([
-                "check-graph",
-                "--config",
-                "sieve.toml",
-                "--control",
-                "graph-inputs",
-                "--format",
-                "json",
-            ])
-            .current_dir(&d)
-            .output()
-            .unwrap()
-    };
-    let o = run(true);
-    assert_eq!(
-        o.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&o.stdout)
-    );
-    // without scoping every .github/ path runs everything, so the claim is inert
-    let o = run(false);
-    assert_eq!(o.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&o.stdout).contains("github: the graph claims no tracked file"));
 }
 
 fn git_in(d: &Path, args: &[&str]) {

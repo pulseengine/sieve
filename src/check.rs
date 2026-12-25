@@ -15,6 +15,7 @@ pub const CONTROLS: &[&str] = &[
     "true-inputs",
     "no-job",
     "inert-overlap",
+    "not-read",
     "fail-open",
     "bazel-srcs",
     "bazel-snapshot",
@@ -88,6 +89,8 @@ pub fn cmd_check_graph(
     let repo = Repo {
         root: root.clone(),
         git: has_git,
+        commit: None,
+        names: None,
     };
     let mut r = Report::default();
 
@@ -178,12 +181,7 @@ pub fn cmd_check_graph(
                         .iter()
                         // under scope_leaf_edits a .github/ claim takes effect (REQ-030,
                         // REQ-035, REQ-036), so it counts
-                        .filter(|f| {
-                            cg.claims_path(f)
-                                && (!is_run_all(cfg, f)
-                                    || (cfg.workflows.scope_leaf_edits
-                                        && f.starts_with(".github/")))
-                        })
+                        .filter(|f| cg.claims_path(f) && !is_run_all(cfg, f))
                         .collect();
                     r.expect(c, !files.is_empty(), "claims-nothing", || {
                         format!("{name}: the graph claims no tracked file")
@@ -272,6 +270,34 @@ pub fn cmd_check_graph(
                     }
                 }
             }
+            ("not-read", Some(_)) if !tracked_ok => {} // refused above
+            ("not-read", Some(g)) => {
+                for class in &cfg.classes {
+                    let Some(cg) = g.get(&class.name) else {
+                        continue;
+                    };
+                    for n in &class.not_read {
+                        let files: Vec<&String> = tracked
+                            .iter()
+                            .filter(|f| graph::claimed(f, std::iter::once(n)))
+                            .collect();
+                        r.expect(c, !files.is_empty(), "not-read-matches-nothing", || {
+                            format!(
+                                "{}: not_read entry `{n}` matches no tracked file",
+                                class.name
+                            )
+                        });
+                        let read = files.iter().find(|f| cg.claims_path(f));
+                        r.expect(c, read.is_none(), "not-read-overlap", || {
+                            format!(
+                                "{}: not_read entry `{n}` covers {}, which the graph shows it reads",
+                                class.name,
+                                read.map_or("", |f| f.as_str())
+                            )
+                        });
+                    }
+                }
+            }
             ("bazel-snapshot", Some(g)) => {
                 for class in &cfg.classes {
                     if class.bazel_snapshot.is_some() {
@@ -305,7 +331,32 @@ pub fn cmd_check_graph(
                             continue;
                         }
                     };
-                    for p in depinfo_inputs(&root, &text) {
+                    let tracked = match repo.tracked() {
+                        Ok(t) => t,
+                        Err(e) => {
+                            r.refuse(c, e);
+                            continue;
+                        }
+                    };
+                    let (inputs, lost) = depinfo_inputs(&root, &text, &tracked);
+                    // what a build script wrote into a folder the class claims
+                    let lost = lost
+                        .into_iter()
+                        .filter(|(p, _)| !(g[class].claims_path(p) && repo.is_file(p)));
+                    let lost: Vec<String> = lost.map(|(_, why)| why).collect();
+                    for why in &lost {
+                        // a class that always runs cannot miss it
+                        r.expect(
+                            c,
+                            !g[class].unresolved.is_empty(),
+                            "depinfo-unplaced",
+                            || format!("{class}: {why} ({file})"),
+                        );
+                    }
+                    if inputs.is_empty() && lost.is_empty() {
+                        r.refuse(c, format!("{file}: names no file of this repository (built in another directory?)"));
+                    }
+                    for p in inputs {
                         r.expect(c, is_run_all(cfg, &p) || g[class].claims_path(&p), "depinfo-unclaimed", || {
                             format!("{class}: rustc read {p} ({file}) but the graph does not claim it")
                         });
@@ -382,7 +433,7 @@ pub fn fail_open_cases(root: &std::path::Path, cfg: &Config) -> Vec<(bool, Strin
     cases
         .into_iter()
         .map(|(ev, base)| {
-            let v = classify::git_mode(root, cfg, ev, base, None);
+            let v = classify::git_mode(root, cfg, &cfg.path, ev, base, None);
             (
                 v.run_all && v.classes.values().all(|b| *b),
                 format!(
@@ -394,12 +445,22 @@ pub fn fail_open_cases(root: &std::path::Path, cfg: &Config) -> Vec<(bool, Strin
         .collect()
 }
 
-/// Repository-relative inputs named by a rustc dep-info file. Absolute paths
-/// outside the repository (toolchain, registry) and build outputs under
-/// target/ are not inputs to classify.
-pub fn depinfo_inputs(root: &std::path::Path, text: &str) -> Vec<String> {
+/// Repository-relative inputs named by a rustc dep-info file, and the paths
+/// sieve cannot place, each with the reason. Absolute paths outside the
+/// repository (toolchain, registry) and untracked build outputs under target/
+/// are not inputs to classify.
+pub fn depinfo_inputs(
+    root: &std::path::Path,
+    text: &str,
+    tracked: &[String],
+) -> (Vec<String>, Vec<(String, String)>) {
     let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut out = std::collections::BTreeSet::new();
+    let mut lost = std::collections::BTreeSet::new();
+    let known = |p: &str| {
+        let dir = format!("{p}/");
+        tracked.iter().any(|t| t == p || t.starts_with(&dir))
+    };
     for line in text.lines() {
         let Some((_, deps)) = split_rule(line) else {
             continue;
@@ -407,23 +468,35 @@ pub fn depinfo_inputs(root: &std::path::Path, text: &str) -> Vec<String> {
         for tok in split_escaped(deps) {
             let p = PathBuf::from(&tok);
             let rel = if p.is_absolute() {
-                match p.strip_prefix(&root_abs).or_else(|_| p.strip_prefix(root)) {
-                    Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                    Err(_) => continue,
-                }
-            } else {
-                match norm("", &tok) {
+                let below = |p: &std::path::Path| {
+                    let r = p.strip_prefix(&root_abs).or_else(|_| p.strip_prefix(root));
+                    // `b/../a/x` is `a/x`
+                    r.ok().and_then(|r| norm("", &crate::repo::slashed(r)))
+                };
+                // another name of the repository, through a link or `..`
+                match below(&p).or_else(|| below(&p.canonicalize().ok()?)) {
                     Some(r) => r,
                     None => continue,
                 }
+            } else {
+                match norm("", &tok) {
+                    // rustc writes them relative to the folder cargo ran in
+                    Some(r) if known(&r) || r.starts_with("target/") => r,
+                    _ => {
+                        let why = "is no tracked file seen from the repository's top folder";
+                        lost.insert((tok.clone(), format!("{tok} {why}")));
+                        continue;
+                    }
+                }
             };
-            if rel.is_empty() || rel.starts_with("target/") {
-                continue;
+            if rel.is_empty() {
+                lost.insert((rel, "the whole repository is an input".to_string()));
+            } else if !rel.starts_with("target/") || known(&rel) {
+                out.insert(rel);
             }
-            out.insert(rel);
         }
     }
-    out.into_iter().collect()
+    (out.into_iter().collect(), lost.into_iter().collect())
 }
 
 /// `target: deps` with the colon not part of a Windows drive or an escape.
@@ -470,6 +543,16 @@ fn split_escaped(s: &str) -> Vec<String> {
 /// cargo itself agrees: every package and target `cargo metadata` reports,
 /// following path dependencies, is claimed by the walk.
 fn cargo_metadata(repo: &Repo, cfg: &Config, g: &Graph, r: &mut Report) {
+    // cargo and rustup would read, and quote, a file outside the repository
+    for f in ["rust-toolchain", "rust-toolchain.toml", "Cargo.toml"] {
+        if repo.path(f).is_symlink() && repo.read(f).is_err() {
+            r.refuse(
+                "cargo-metadata",
+                format!("{f} is a link that leaves the repository"),
+            );
+            return;
+        }
+    }
     let root_abs = repo
         .root
         .canonicalize()
@@ -478,7 +561,7 @@ fn cargo_metadata(repo: &Repo, cfg: &Config, g: &Graph, r: &mut Report) {
         PathBuf::from(p)
             .strip_prefix(&root_abs)
             .ok()
-            .map(|x| x.to_string_lossy().replace('\\', "/"))
+            .map(crate::repo::slashed)
     };
     for class in &cfg.classes {
         let mut manifests = class.cargo.clone();
@@ -491,18 +574,18 @@ fn cargo_metadata(repo: &Repo, cfg: &Config, g: &Graph, r: &mut Report) {
             if !seen.insert((m.clone(), is_root)) {
                 continue;
             }
-            let o = Command::new("cargo")
-                .args([
-                    "metadata",
-                    "--no-deps",
-                    "--offline",
-                    "--format-version",
-                    "1",
-                    "--manifest-path",
-                ])
-                .arg(repo.path(&m))
-                .current_dir(&repo.root)
-                .output();
+            let mut c = Command::new("cargo");
+            c.args([
+                "metadata",
+                "--no-deps",
+                "--offline",
+                "--format-version",
+                "1",
+                "--manifest-path",
+            ])
+            .arg(repo.path(&m))
+            .current_dir(&repo.root);
+            let o = crate::run::output(&mut c, std::time::Duration::from_secs(120));
             let o = match o {
                 Ok(o) => o,
                 Err(e) => {
@@ -514,7 +597,12 @@ fn cargo_metadata(repo: &Repo, cfg: &Config, g: &Graph, r: &mut Report) {
                 r.expect("cargo-metadata", false, "cargo-metadata-failed", || {
                     format!(
                         "cargo metadata {m}: {}",
+                        // not the lines it quotes from a file
                         String::from_utf8_lossy(&o.stderr)
+                            .lines()
+                            .filter(|l| !l.contains('|'))
+                            .collect::<Vec<_>>()
+                            .join(" ")
                             .trim()
                             .chars()
                             .take(300)
@@ -524,11 +612,23 @@ fn cargo_metadata(repo: &Repo, cfg: &Config, g: &Graph, r: &mut Report) {
                 continue;
             }
             let meta: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+            if meta["packages"].as_array().is_none_or(Vec::is_empty) {
+                r.expect("cargo-metadata", false, "cargo-metadata-failed", || {
+                    format!("cargo metadata {m}: names no package")
+                });
+                continue;
+            }
+            // cargo lists every member of the workspace; a job on one of them
+            // builds that one and what it depends on
+            let own = meta["packages"].as_array().into_iter().flatten().any(|p| {
+                let at = p["manifest_path"].as_str().and_then(rel);
+                at.as_deref() == Some(m.as_str())
+            });
             for pkg in meta["packages"].as_array().into_iter().flatten() {
                 let Some(pm) = pkg["manifest_path"].as_str().and_then(rel) else {
                     continue;
                 };
-                if pm != m && !is_root {
+                if pm != m && (own || !is_root) {
                     continue;
                 }
                 r.expect("cargo-metadata", g[&class.name].claims_path(&pm), "cargo-unclaimed", || {
@@ -589,9 +689,20 @@ mod tests {
     fn depinfo_parses_and_filters() {
         let root = std::env::temp_dir();
         let d = "target/x.d: ffi/src/lib.rs /rustup/core/lib.rs a\\ b.rs\n\nffi/src/lib.rs:\n";
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let tracked = s(&["a b.rs", "ffi/src/lib.rs", "target/t.rs"]);
         assert_eq!(
-            depinfo_inputs(&root, d),
-            vec!["a b.rs".to_string(), "ffi/src/lib.rs".to_string()]
+            depinfo_inputs(&root, d, &tracked),
+            (s(&["a b.rs", "ffi/src/lib.rs"]), vec![])
         );
+        // tracked below target/, relative to another folder, the top folder
+        let top = root.canonicalize().unwrap();
+        let d = format!(
+            "x: target/t.rs target/o.rs src/lib.rs ../y {}/b/..\n",
+            top.display()
+        );
+        let (inputs, lost) = depinfo_inputs(&root, &d, &tracked);
+        assert_eq!(inputs, s(&["target/t.rs"]));
+        assert_eq!(lost.len(), 3, "{lost:?}");
     }
 }

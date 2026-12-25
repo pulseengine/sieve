@@ -66,43 +66,87 @@ fn run_old(
     root: &Path,
     paths_file: &Path,
     out_file: &Path,
+    classes: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, bool>, String> {
     let _ = std::fs::remove_file(out_file);
-    let st = Command::new(&o.old)
-        .args(&o.old_args)
+    let mut c = Command::new(&o.old);
+    c.args(&o.old_args)
         .current_dir(root)
         .env("GATE_PROBE_FILES", paths_file)
         .env("GITHUB_OUTPUT", out_file)
         .env_remove("EVENT_NAME")
-        .env_remove("BASE_SHA")
-        .output()
-        .map_err(|e| format!("run {}: {e}", o.old))?;
+        .env_remove("BASE_SHA");
+    let limit = std::time::Duration::from_secs(300);
+    let st = crate::run::output(&mut c, limit).map_err(|e| format!("run {}: {e}", o.old))?;
     if !st.status.success() {
         return Err(format!("{} exited {:?}", o.old, st.status.code()));
     }
     let text = std::fs::read_to_string(out_file)
         .map_err(|e| format!("{} wrote no GITHUB_OUTPUT: {e}", o.old))?;
-    Ok(old_selection(&text, &o.map))
+    // a misspelt name, or an output the detector stopped printing
+    let printed: BTreeSet<String> = outputs(&text).into_iter().map(|(k, _)| k).collect();
+    if let Some(k) = o.map.keys().find(|k| !printed.contains(*k)) {
+        return Err(format!(
+            "{} printed no output {k}, which --map names",
+            o.old
+        ));
+    }
+    old_selection(&text, &o.map, classes)
+}
+
+/// `k=v` lines and `k<<END` blocks of a GITHUB_OUTPUT file.
+fn outputs(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        let eq = l.find('=').unwrap_or(usize::MAX);
+        match l.find("<<").filter(|h| *h < eq) {
+            Some(h) => {
+                let end = l[h + 2..].trim();
+                let body: Vec<&str> = lines.by_ref().take_while(|x| x.trim() != end).collect();
+                out.push((l[..h].trim().to_string(), body.join("\n")));
+            }
+            None if eq != usize::MAX => {
+                out.push((l[..eq].trim().to_string(), l[eq + 1..].to_string()))
+            }
+            None => {}
+        }
+    }
+    out
 }
 
 /// Class selection from the old detector's GITHUB_OUTPUT. Several old outputs
 /// mapped to one class select it if any of them is true (sieve#25: it was
-/// last-wins, so the class's verdict depended on the output order).
-fn old_selection(text: &str, map: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, bool> {
+/// last-wins, so the class's verdict depended on the output order). A value
+/// for a class that is neither true nor false (any case, quoted or not) is an
+/// error: read as false it would hide a narrowing.
+fn old_selection(
+    text: &str,
+    map: &BTreeMap<String, Vec<String>>,
+    classes: &BTreeSet<String>,
+) -> Result<BTreeMap<String, bool>, String> {
     let mut m: BTreeMap<String, bool> = BTreeMap::new();
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            let sel = v.trim() == "true";
-            let targets = match map.get(k.trim()) {
-                Some(classes) => classes.clone(),
-                None => vec![k.trim().to_string()],
+    for (k, v) in outputs(text) {
+        let targets = map.get(&k).cloned().unwrap_or_else(|| vec![k.clone()]);
+        for c in targets.into_iter().filter(|c| classes.contains(c)) {
+            let sel = match v
+                .trim()
+                .trim_matches(['"', '\''])
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(format!(
+                        "the old detector's {k} is `{v}`, not true or false"
+                    ))
+                }
             };
-            for c in targets {
-                *m.entry(c).or_insert(false) |= sel;
-            }
+            *m.entry(c).or_insert(false) |= sel;
         }
     }
-    m
+    Ok(m)
 }
 
 pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
@@ -113,6 +157,27 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    if commits.len() < o.commits {
+        match gitrepo::is_shallow(&root) {
+            Ok(false) => crate::log::err!(
+                "sieve equivalence: the history has {} commit(s), fewer than the {} asked for",
+                commits.len(),
+                o.commits
+            ),
+            Ok(true) => {
+                crate::log::err!(
+                    "sieve equivalence: refused: a shallow clone with {} of {} commit(s); fetch the whole history",
+                    commits.len(),
+                    o.commits
+                );
+                return ExitCode::from(3);
+            }
+            Err(e) => {
+                crate::log::err!("sieve equivalence: refused: {e}");
+                return ExitCode::from(3);
+            }
+        }
+    }
     let tmp = match private_dir() {
         Ok(d) => d,
         Err(e) => {
@@ -124,6 +189,8 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
     let repo = Repo {
         root: root.clone(),
         git: false,
+        commit: None,
+        names: None,
     };
     let classes: BTreeSet<String> = cfg.classes.iter().map(|c| c.name.clone()).collect();
     let (mut identical, mut wider, mut errors) = (0usize, 0usize, Vec::new());
@@ -131,7 +198,10 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
     let mut accepted: Vec<serde_json::Value> = Vec::new();
     let mut skipped: Vec<serde_json::Value> = Vec::new();
     let mut compared_classes: BTreeSet<String> = BTreeSet::new();
+    // the classes the old detector selected at least once
+    let mut old_selected: BTreeSet<String> = BTreeSet::new();
     let mut compared = 0usize;
+    let mut partial = Vec::new();
     for (commit, parent) in &commits {
         let paths = match gitrepo::diff_names(&root, parent, commit) {
             Ok(p) if !p.is_empty() => p,
@@ -149,28 +219,30 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
             errors.push(json!({"commit": commit, "error": e.to_string()}));
             continue;
         }
-        let old = match run_old(o, &root, &paths_file, &out_file) {
+        let old = match run_old(o, &root, &paths_file, &out_file, &classes) {
             Ok(m) => m,
             Err(e) => {
                 errors.push(json!({"commit": commit, "error": e}));
                 continue;
             }
         };
-        let new = classify::classify_paths_revs(
-            &repo,
-            cfg,
-            &paths,
-            Some(classify::Revs {
-                base: parent,
-                head: commit,
-            }),
-        );
+        let new = classify::classify_paths(&repo, cfg, &paths);
+        // it selected everything because it could not judge: no comparison
+        if let Some(why) = new.reason.as_ref().filter(|r| r.starts_with("internal:")) {
+            errors.push(json!({"commit": commit, "error": why}));
+            continue;
+        }
         compared += 1;
+        let unanswered = classes.iter().filter(|c| !old.contains_key(*c));
+        partial.push((commit, unanswered.cloned().collect::<Vec<_>>()));
         let mut lost = Vec::new();
         let mut gained = false;
         for c in &classes {
             let Some(&o_sel) = old.get(c) else { continue };
             compared_classes.insert(c.clone());
+            if o_sel {
+                old_selected.insert(c.clone());
+            }
             let n_sel = new.classes.get(c).copied().unwrap_or(true);
             if o_sel && !n_sel {
                 lost.push(c.clone());
@@ -207,8 +279,21 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
         }
     }
     let _ = std::fs::remove_dir_all(&tmp);
+    // a class it answers for only sometimes was not compared the other times
+    for (commit, mut gone) in partial {
+        gone.retain(|c| compared_classes.contains(c));
+        if !gone.is_empty() {
+            errors.push(json!({"commit": commit, "error": format!("the old detector gave no answer for {gone:?}")}));
+        }
+    }
     let uncompared: Vec<&String> = classes.difference(&compared_classes).collect();
     let refused = compared == 0 || compared_classes.is_empty();
+    let never: Vec<&String> = compared_classes.difference(&old_selected).collect();
+    if !never.is_empty() && !refused {
+        crate::log::err!(
+            "sieve equivalence: WARNING: the old detector selected {never:?} for none of these commits, so nothing shows whether sieve selects less"
+        );
+    }
     if o.format == "json" {
         let out = json!({
             "schema": crate::EQUIVALENCE_SCHEMA,
@@ -226,6 +311,7 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
             "errors": errors,
             "classes_compared": compared_classes,
             "classes_uncompared": uncompared,
+            "classes_never_selected": never,
             "refused": refused,
         });
         println!("{}", crate::log::json(&out));
@@ -273,7 +359,14 @@ pub fn cmd(o: &Opts, root: PathBuf, cfg: &Config) -> ExitCode {
             uncompared
         );
     }
-    if refused {
+    if !uncompared.is_empty() && !refused {
+        crate::log::err!(
+            "sieve equivalence: the old detector gave no answer for {uncompared:?}; map one of its outputs to each with --map"
+        );
+    }
+    if !narrower.is_empty() && !refused {
+        ExitCode::from(1)
+    } else if refused || !uncompared.is_empty() {
         ExitCode::from(3)
     } else if !narrower.is_empty() || !errors.is_empty() {
         // An error leaves a commit uncompared: not a pass.

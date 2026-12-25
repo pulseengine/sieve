@@ -35,6 +35,9 @@ pub const DEFAULT_RUN_ALL_BASENAMES: &[&str] = &[
     "flake.lock",
     "lean-toolchain",
 ];
+/// Any file whose name starts like this: `WORKSPACE.bzlmod`,
+/// `MODULE.bazel.lock`, `rust-toolchain.toml`.
+pub const RUN_ALL_STEMS: &[&str] = &["WORKSPACE", "MODULE.bazel", "rust-toolchain"];
 pub const DEFAULT_RUN_ALL_SUFFIXES: &[&str] = &[".bzl"];
 /// A directory name that runs everything wherever it sits (`.cargo/config.toml`
 /// changes how every crate below it builds).
@@ -56,6 +59,9 @@ pub struct Class {
     pub bazel_build: Vec<String>,
     pub bazel_snapshot: Option<BazelSnapshot>,
     pub true_inputs: Vec<String>,
+    /// HAND-MAINTAINED: paths this class does not read. Only these, `[inert]`
+    /// and docs-only files can leave the class unselected.
+    pub not_read: Vec<String>,
 }
 
 /// `[workflows]`: what `sieve check-workflows` needs beyond the classes.
@@ -75,12 +81,6 @@ pub struct Workflows {
     /// control, proof checks, equivalence jobs). check-workflows fails any of
     /// them that can be skipped (REQ-028).
     pub never_skip_jobs: Vec<String>,
-    /// REQ-030 (opt-in): a modification of one leaf workflow file that leaves
-    /// its triggers, its classifier jobs and every job's gating unchanged
-    /// selects the classes of the jobs it touches instead of every class.
-    /// git mode only (the base version is needed); anything else under
-    /// `.github/` still selects everything.
-    pub scope_leaf_edits: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,10 +92,8 @@ pub struct Config {
     pub run_all_suffixes: Vec<String>,
     pub run_all_basenames: Vec<String>,
     pub run_all_dirs: Vec<String>,
-    /// The `[run_all]` prefixes and basenames the adopter wrote (also merged
-    /// into the lists above). A narrowing of a built-in entry (REQ-027,
-    /// REQ-030) never narrows one of these.
-    pub adopter_run_all_prefixes: Vec<String>,
+    /// The `[run_all]` basenames the adopter wrote (also merged into the list
+    /// above). A narrowing of a built-in entry (REQ-027) never narrows these.
     pub adopter_run_all_basenames: Vec<String>,
     pub inert_files: Vec<String>,
     pub inert_prefixes: Vec<String>,
@@ -144,8 +142,9 @@ fn check_keys(t: &toml::map::Map<String, Value>, allowed: &[&str], what: &str) -
     Ok(())
 }
 
-fn valid_rel(p: &str) -> bool {
+pub fn valid_rel(p: &str) -> bool {
     !p.is_empty()
+        && !p.contains("//")
         && !p.starts_with('/')
         && !p.split('/').any(|c| c == ".." || c == ".")
         && !p.contains('\\')
@@ -170,7 +169,7 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
     // DD-010: sieve.yaml (YAML 1.2, rivet-yaml) and sieve.toml carry the same
     // schema; both are read into one value and checked by the same rules.
     let doc: Value = if is_yaml(rel_path) {
-        rivet_yaml::from_str(text).map_err(|e| format!("{rel_path}: {e}"))?
+        crate::yaml::config(text).map_err(|e| format!("{rel_path}: {e}"))?
     } else {
         toml::from_str(text).map_err(|e| format!("{rel_path}: {e}"))?
     };
@@ -237,13 +236,8 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
                 dst.extend(strs(v, &format!("run_all.{k}"))?);
             }
         }
-        for (k, dst) in [
-            ("prefixes", &mut c.adopter_run_all_prefixes),
-            ("basenames", &mut c.adopter_run_all_basenames),
-        ] {
-            if let Some(v) = t.get(k) {
-                dst.extend(strs(v, &format!("run_all.{k}"))?);
-            }
+        if let Some(v) = t.get("basenames") {
+            c.adopter_run_all_basenames = strs(v, "run_all.basenames")?;
         }
     }
     if let Some(v) = top.get("inert") {
@@ -256,6 +250,40 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
             c.inert_prefixes = strs(v, "inert.prefixes")?;
             if let Some(bad) = c.inert_prefixes.iter().find(|p| !p.ends_with('/')) {
                 return Err(format!("inert.prefixes: `{bad}` must end with `/`"));
+            }
+        }
+    }
+    // an entry in a form no changed path has would match nothing
+    let lists = [
+        ("run_all.files", &c.run_all_files),
+        ("run_all.prefixes", &c.run_all_prefixes),
+        ("run_all.basenames", &c.run_all_basenames),
+        ("run_all.suffixes", &c.run_all_suffixes),
+        ("inert.files", &c.inert_files),
+        ("inert.prefixes", &c.inert_prefixes),
+    ];
+    for (k, list) in lists {
+        for p in list {
+            if k == "run_all.files" && (p == rel_path || *p == other_format(rel_path)) {
+                continue; // where --config says, also outside the repository
+            }
+            let folder = k.ends_with("prefixes");
+            let form = if folder {
+                p.strip_suffix('/').unwrap_or(p)
+            } else {
+                p
+            };
+            if p.contains('*') {
+                return Err(format!("{k}: `{p}`: patterns are not supported"));
+            }
+            if k == "run_all.suffixes" {
+                continue; // any end of a path
+            }
+            if !valid_rel(form) || p.contains("//") || (!folder && form.ends_with('/')) {
+                return Err(format!("{k}: `{p}` is not a repository-relative path"));
+            }
+            if k.ends_with("basenames") && p.contains('/') {
+                return Err(format!("{k}: `{p}` is a path, not a file name"));
             }
         }
     }
@@ -295,7 +323,8 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
     };
     let ordered: BTreeMap<_, _> = classes.into_iter().collect();
     for (name, v) in ordered {
-        if name == "run_all"
+        if name.eq_ignore_ascii_case("run_all")
+            || name.eq_ignore_ascii_case("compared")
             || !name
                 .chars()
                 .next()
@@ -305,6 +334,15 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
         {
             return Err(format!("class `{name}`: not a valid output name"));
+        }
+        // GitHub does not tell output names apart by case
+        if c.classes
+            .iter()
+            .any(|k: &Class| k.name.eq_ignore_ascii_case(&name))
+        {
+            return Err(format!(
+                "class `{name}`: another class has this name in other case"
+            ));
         }
         let what = format!("class.{name}");
         let t = table(&v, &what)?;
@@ -318,6 +356,7 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
                 "bazel_build",
                 "bazel_snapshot",
                 "true_inputs",
+                "not_read",
             ],
             &what,
         )?;
@@ -332,10 +371,17 @@ pub fn parse(text: &str, rel_path: &str) -> Result<Config> {
             ("hand", &mut cl.hand),
             ("bazel_build", &mut cl.bazel_build),
             ("true_inputs", &mut cl.true_inputs),
+            ("not_read", &mut cl.not_read),
         ] {
             if let Some(v) = t.get(k) {
                 *dst = strs(v, &format!("{what}.{k}"))?;
-                if let Some(bad) = dst.iter().find(|p| !valid_rel(p.trim_end_matches('/'))) {
+                if let Some(bad) = dst.iter().find(|p| k != "cargo_glob" && p.contains('*')) {
+                    return Err(format!("{what}.{k}: `{bad}`: patterns are not supported"));
+                }
+                if let Some(bad) = dst
+                    .iter()
+                    .find(|p| p.contains("//") || !valid_rel(p.strip_suffix('/').unwrap_or(p)))
+                {
                     return Err(format!(
                         "{what}.{k}: `{bad}` is not a repository-relative path"
                     ));
@@ -410,10 +456,10 @@ fn parse_workflows(t: &toml::map::Map<String, Value>, classes: &[Class]) -> Resu
             w.job_outputs.insert(job.clone(), outs);
         }
     }
-    if let Some(v) = t.get("scope_leaf_edits") {
-        w.scope_leaf_edits = v
-            .as_bool()
-            .ok_or("workflows.scope_leaf_edits: expected true or false")?;
+    // Removed in v0.6.0 (DD-013): a workflow edit runs everything. A config that
+    // still has the boolean works as before the feature.
+    if t.get("scope_leaf_edits").is_some_and(|v| !v.is_bool()) {
+        return Err("workflows.scope_leaf_edits was removed; delete the key".into());
     }
     if let Some(v) = t.get("never_skip_jobs") {
         w.never_skip_jobs = strs(v, "workflows.never_skip_jobs")?;

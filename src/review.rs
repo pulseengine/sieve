@@ -5,7 +5,10 @@
 //! owner-review, the opposite of classify's direction: here the safe answer
 //! is "a person looks".
 
+use crate::gitrepo::Texts;
+use crate::repo::norm;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 use toml::Value;
@@ -173,10 +176,31 @@ fn applies(t: &Text, path: &str) -> bool {
     t.files.iter().any(|p| path_matches(p, path)) && !t.except.iter().any(|p| path_matches(p, path))
 }
 
+/// Lower case, without quotes and with single blanks, none before a colon:
+/// `"id-token" :  "write"` is YAML for `id-token: write`.
+fn squeeze(s: &str) -> String {
+    let s = s.to_lowercase().replace(['"', '\''], "");
+    let words: Vec<&str> = s.split_whitespace().collect();
+    words.join(" ").replace(" :", ":")
+}
+
+/// Whether the file has to be read to decide.
+fn may_apply(t: &Text, path: &str) -> bool {
+    applies(t, path) || t.files.iter().any(|f| f == "#!")
+}
+
+/// Whether a rule on file contents reads this file.
+fn applies_text(t: &Text, path: &str, texts: &[Option<&str>]) -> bool {
+    applies(t, path)
+        || (t.files.iter().any(|f| f == "#!")
+            && !t.except.iter().any(|p| path_matches(p, path))
+            && texts.iter().flatten().any(|x| x.starts_with("#!")))
+}
+
 /// Markers match case-insensitively: `rustsec-` and `Cosign` count too.
 fn line_hits(t: &Text, line: &str) -> bool {
-    let l = line.to_lowercase();
-    let has = |m: &String| l.contains(&m.to_lowercase());
+    let l = squeeze(line);
+    let has = |m: &String| l.contains(&squeeze(m));
     (t.any.is_empty() || t.any.iter().any(has)) && t.all.iter().all(has)
 }
 
@@ -187,6 +211,32 @@ fn excerpt(line: &str) -> String {
 
 /// A path's text at merge-base and at head, None where absent.
 type Pair<'a> = dyn FnMut(&str) -> Result<(Option<String>, Option<String>), String> + 'a;
+
+/// A path's two texts. A file only the `#!` rule looks at may be a picture or
+/// a link; one a rule names must be readable text, or the review fails.
+#[allow(clippy::type_complexity)]
+fn texts_of(
+    t: &Text,
+    path: &str,
+    pair: &mut Pair<'_>,
+) -> Result<Option<(Option<String>, Option<String>)>, String> {
+    let named = applies(t, path);
+    match pair(path) {
+        Err(_) if !named => Ok(None),
+        Err(e) => Err(e),
+        Ok((b, h)) => {
+            if named
+                && [&b, &h]
+                    .into_iter()
+                    .flatten()
+                    .any(|x| x.contains(['\u{fffd}', '\0']))
+            {
+                return Err(format!("{path} is not UTF-8 text"));
+            }
+            Ok(Some((b, h)))
+        }
+    }
+}
 
 /// Evaluate `rules` on the changed paths. `pair` yields a path's text at
 /// merge-base and at head (None where absent); it is called only for paths a
@@ -205,10 +255,13 @@ fn evaluate(rules: &[Rule], changed: &[String], pair: &mut Pair<'_>) -> Result<V
                 out.push(mk(None));
                 continue;
             }
-            if let Some(t) = r.content.as_ref().filter(|t| applies(t, path)) {
-                let (b, h) = pair(path)?;
+            if let Some(t) = r.content.as_ref().filter(|t| may_apply(t, path)) {
+                let Some((b, h)) = texts_of(t, path, pair)? else {
+                    continue;
+                };
                 let hit = [h.as_deref(), b.as_deref()]
                     .into_iter()
+                    .filter(|_| applies_text(t, path, &[b.as_deref(), h.as_deref()]))
                     .flatten()
                     .flat_map(str::lines)
                     .find(|l| line_hits(t, l));
@@ -217,10 +270,15 @@ fn evaluate(rules: &[Rule], changed: &[String], pair: &mut Pair<'_>) -> Result<V
                     continue;
                 }
             }
-            if let Some(t) = r.added_lines.as_ref().filter(|t| applies(t, path)) {
-                let (b, h) = pair(path)?;
+            if let Some(t) = r.added_lines.as_ref().filter(|t| may_apply(t, path)) {
+                let Some((b, h)) = texts_of(t, path, pair)? else {
+                    continue;
+                };
                 // A line is added when head has more copies of it than the
                 // base, so an existing identical line cannot hide a new one.
+                if !applies_text(t, path, &[b.as_deref(), h.as_deref()]) {
+                    continue;
+                }
                 let mut left: std::collections::HashMap<&str, usize> = Default::default();
                 for l in b.as_deref().unwrap_or("").lines() {
                     *left.entry(l).or_default() += 1;
@@ -274,8 +332,43 @@ fn run(root: &Path, base: &str, head: &str) -> Outcome {
                 "changed path is not UTF-8 (or contains U+FFFD): {p}"
             ));
         }
-        let mut pair = |p: &str| crate::gitrepo::blob_pair(root, base, head, p);
-        let mut m = evaluate(&rules, &changed, &mut pair)?;
+        let mut m = crate::gitrepo::with_pairs(root, base, head, |read, links| {
+            // a changed file counts under the name of every link to it, too:
+            // `scripts/sign` may be a link to `docs/sign.txt`
+            let mut also: BTreeMap<String, String> = BTreeMap::new();
+            let links = links()?;
+            let mut todo: Vec<(String, String)> =
+                changed.iter().map(|p| (p.clone(), p.clone())).collect();
+            while let Some((name, file)) = todo.pop() {
+                for (link, to) in &links {
+                    let to = norm(crate::repo::dirname(link), to).unwrap_or_default();
+                    let below = match name.strip_prefix(&to) {
+                        Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+                        _ => continue,
+                    };
+                    let name = format!("{link}{below}");
+                    if also.len() < 10_000 && !also.contains_key(&name) && !to.is_empty() {
+                        also.insert(name.clone(), file.clone());
+                        todo.push((name, file.clone()));
+                    }
+                }
+            }
+            if also.len() >= 10_000 {
+                return Err("too many links to the changed files".into());
+            }
+            let mut all = changed.clone();
+            all.extend(also.keys().filter(|n| !changed.contains(n)).cloned());
+            // the rules ask for the same file one after the other
+            let mut last: Option<(String, Result<Texts, String>)> = None;
+            let mut pair = |p: &str| {
+                let p = also.get(p).map_or(p, |f| f.as_str());
+                if last.as_ref().is_none_or(|(l, _)| l != p) {
+                    last = Some((p.to_string(), read(p)));
+                }
+                last.as_ref().unwrap().1.clone()
+            };
+            evaluate(&rules, &all, &mut pair)
+        })?;
         // the repository file is read at three revisions; report each match once
         let mut seen = std::collections::HashSet::new();
         m.retain(|x| seen.insert((x.rule.clone(), x.path.clone(), x.evidence.clone())));

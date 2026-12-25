@@ -6,15 +6,20 @@
 use serde_json::Value;
 
 /// One log line's text: printable ASCII except `#` and `%`, anything else as
-/// `?`. The JSON output carries the exact value.
+/// `?`, and no `::` at its start. The JSON output carries the exact value.
 pub fn text(s: &str) -> String {
-    s.chars()
+    let line: String = s
+        .chars()
         .map(|c| match c {
             '#' | '%' => '?',
             ' '..='~' => c,
             _ => '?',
         })
-        .collect()
+        .collect();
+    if line.trim_start().starts_with("::") {
+        return line.replacen("::", "??", 1);
+    }
+    line
 }
 
 /// A JSON document for stdout. `##[` can only occur inside a string, where
@@ -34,3 +39,28 @@ macro_rules! err {
     ($($a:tt)*) => { eprintln!("{}", crate::log::text(&format!($($a)*))) };
 }
 pub(crate) use {err, out};
+
+/// The panic hook. A crash message can quote its input. A closed stderr is
+/// ignored: a second panic in here would abort the process.
+pub fn crash(p: &std::panic::PanicHookInfo) {
+    use std::io::Write;
+    let line = text(&format!("sieve: crashed: {p}"));
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+#[cfg(test)]
+mod tests {
+    // rivet: verifies REQ-042
+    #[test]
+    fn a_line_cannot_start_a_command() {
+        for (s, want) in [
+            ("::error::x", "??error::x"),
+            ("  ::error::x", "  ??error::x"),
+            ("\u{a0}\t::error::x", "??::error::x"),
+            ("  a ::b::", "  a ::b::"),
+            ("x##[error]%\n\u{e9}", "x??[error]???"),
+        ] {
+            assert_eq!(super::text(s), want);
+        }
+    }
+}

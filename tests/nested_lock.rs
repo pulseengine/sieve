@@ -9,10 +9,10 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_sieve");
 
-const CFG: &str = "[class.n]\ncargo = [\"nested/ws/m/Cargo.toml\"]\n\
-[class.s]\ncargo = [\"standalone/Cargo.toml\"]\n\
-[class.a]\ncargo = [\"a/Cargo.toml\"]\n\
-[class.h]\nhand = [\"other/\"]\n";
+const CFG: &str = "[class.n]\ncargo = [\"nested/ws/m/Cargo.toml\"]\nnot_read = [\"nested/\", \"standalone/\", \"a/\", \"other/\"]\n\
+[class.s]\ncargo = [\"standalone/Cargo.toml\"]\nnot_read = [\"nested/\", \"standalone/\", \"a/\", \"other/\"]\n\
+[class.a]\ncargo = [\"a/Cargo.toml\"]\nnot_read = [\"nested/\", \"standalone/\", \"a/\", \"other/\"]\n\
+[class.h]\nhand = [\"other/\"]\nnot_read = [\"nested/\", \"standalone/\", \"a/\", \"other/\"]\n";
 
 /// root workspace (member a) with the root Cargo.lock; nested/ws, a
 /// workspace with member m and its own lock; standalone, a package that
@@ -84,7 +84,7 @@ fn classify(d: &Path, path: &str) -> serde_json::Value {
 }
 
 fn selected(v: &serde_json::Value) -> Vec<String> {
-    v["classes"]
+    v["report"]["classes"]
         .as_object()
         .unwrap()
         .iter()
@@ -94,8 +94,8 @@ fn selected(v: &serde_json::Value) -> Vec<String> {
 }
 
 fn assert_run_all(v: &serde_json::Value, why: &str) {
-    assert_eq!(v["run_all"], true, "{v}");
-    let reason = v["reason"].as_str().unwrap_or("");
+    assert_eq!(v["report"]["run_all"], true, "{v}");
+    let reason = v["report"]["reason"].as_str().unwrap_or("");
     assert!(reason.contains(why), "reason {reason:?} lacks {why:?}");
 }
 
@@ -104,12 +104,12 @@ fn assert_run_all(v: &serde_json::Value, why: &str) {
 fn a_nested_workspace_lock_selects_the_classes_that_build_it() {
     let d = tree("scoped", CFG, &[]);
     let v = classify(&d, "nested/ws/Cargo.lock");
-    assert_eq!(v["run_all"], false, "{v}");
+    assert_eq!(v["report"]["run_all"], false, "{v}");
     assert_eq!(selected(&v), ["n"], "{v}");
     assert_eq!(v["explain"]["n"][0]["via"], "cargo-lock", "{v}");
 
     let v = classify(&d, "standalone/Cargo.lock");
-    assert_eq!(v["run_all"], false, "{v}");
+    assert_eq!(v["report"]["run_all"], false, "{v}");
     assert_eq!(selected(&v), ["s"], "{v}");
 }
 
@@ -194,7 +194,8 @@ fn check_graph_accepts_the_lock_claims() {
 fn a_lock_selects_every_class_that_claims_inside_its_workspace() {
     // m2 is a second member of nested/ws that no Cargo walk reaches, hand-
     // claimed by h2: the lock pins its build too.
-    let cfg = format!("{CFG}[class.h2]\nhand = [\"nested/ws/m2/\"]\n");
+    let cfg =
+        format!("{CFG}[class.h2]\nhand = [\"nested/ws/m2/\"]\nnot_read = [\"standalone/\"]\n");
     let d = tree(
         "whole-workspace",
         &cfg,
@@ -211,7 +212,7 @@ fn a_lock_selects_every_class_that_claims_inside_its_workspace() {
         ],
     );
     let v = classify(&d, "nested/ws/Cargo.lock");
-    assert_eq!(v["run_all"], false, "{v}");
+    assert_eq!(v["report"]["run_all"], false, "{v}");
     assert_eq!(selected(&v), ["h2", "n"], "{v}");
 }
 
@@ -277,7 +278,7 @@ fn cold_review_layouts_pick_cargos_lock_or_select_everything() {
     // 1. nested/ws excludes tool, so Cargo builds tool with the ROOT
     //    workspace's lock (the root lists it). tool's walk must not claim
     //    nested/ws/Cargo.lock; nested/ws/Cargo.lock then selects only n.
-    let cfg = format!("{CFG}[class.t]\ncargo = [\"nested/ws/tool/Cargo.toml\"]\n");
+    let cfg = format!("{CFG}[class.t]\ncargo = [\"nested/ws/tool/Cargo.toml\"]\nnot_read = [\"nested/\", \"standalone/\", \"a/\", \"other/\"]\n");
     let d = tree(
         "exclude",
         &cfg,
@@ -298,8 +299,8 @@ fn cold_review_layouts_pick_cargos_lock_or_select_everything() {
         ],
     );
     let v = classify(&d, "nested/ws/Cargo.lock");
-    assert_eq!(v["run_all"], false, "{v}");
-    assert_eq!(v["classes"]["n"], true, "{v}");
+    assert_eq!(v["report"]["run_all"], false, "{v}");
+    assert_eq!(v["report"]["classes"]["n"], true, "{v}");
     // t is selected only for its claims inside nested/ws, not through the lock.
     assert_ne!(v["explain"]["t"][0]["via"], "cargo-lock", "{v}");
 
@@ -391,7 +392,7 @@ fn bazel_and_nix_forms_the_cold_review_found_select_everything() {
 fn an_explicit_member_wins_over_exclude_and_nix_relative_paths_count() {
     // nested/ws lists tool as a member AND excludes it: Cargo keeps it a
     // member, so tool builds with nested/ws/Cargo.lock and claims it.
-    let cfg = format!("{CFG}[class.t]\ncargo = [\"nested/ws/tool/Cargo.toml\"]\n");
+    let cfg = format!("{CFG}[class.t]\ncargo = [\"nested/ws/tool/Cargo.toml\"]\nnot_read = [\"nested/\", \"standalone/\", \"a/\", \"other/\"]\n");
     let d = tree(
         "member-beats-exclude",
         &cfg,
@@ -434,7 +435,7 @@ fn an_implicit_workspace_root_owns_the_lock_beside_it() {
     // layout) and fuzz/ a cargo-fuzz crate with a path dependency on it. Cargo
     // makes each package its own workspace root, so fuzz/Cargo.lock pins the
     // fuzz build only (jig replay: gale #450, pulseengine.eu #402).
-    let cfg = "[class.fuzz]\ncargo = [\"fuzz/Cargo.toml\"]\n[class.g]\ncargo = [\"Cargo.toml\"]\n";
+    let cfg = "[class.fuzz]\ncargo = [\"fuzz/Cargo.toml\"]\n[class.g]\ncargo = [\"Cargo.toml\"]\nnot_read = [\"fuzz/\"]\n";
     let d = tree(
         "implicit-root",
         cfg,
@@ -450,7 +451,7 @@ fn an_implicit_workspace_root_owns_the_lock_beside_it() {
         ],
     );
     let v = classify(&d, "fuzz/Cargo.lock");
-    assert_eq!(v["run_all"], false, "{v}");
+    assert_eq!(v["report"]["run_all"], false, "{v}");
     assert_eq!(selected(&v), ["fuzz"], "{v}");
     // the root lock stays built-in run-all
     assert_run_all(&classify(&d, "Cargo.lock"), "is CI, toolchain");

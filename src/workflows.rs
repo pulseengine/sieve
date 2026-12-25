@@ -221,7 +221,19 @@ fn trigger_state(wf: &Yaml) -> Option<Problem> {
                     }
                 }
                 if let Some(b) = get_nn(pr, "branches") {
-                    if !members(b).iter().any(|m| m == "main") {
+                    // patterns apply in order: a later `!...` can take main out again
+                    let b_ = members(b);
+                    let kept = b_.iter().rposition(|m| m == "main").is_some_and(|i| {
+                        // `!release/**` names no branch that main could be
+                        !b_[i..].iter().any(|m| {
+                            m.strip_prefix('!').is_some_and(|x| {
+                                let fixed = x.split(['*', '?', '[', '+', '(']).next();
+                                x == "main"
+                                    || (fixed != Some(x) && "main".starts_with(fixed.unwrap_or("")))
+                            })
+                        })
+                    });
+                    if !kept {
                         return Some((
                             "branch-mismatch",
                             format!("branches=[{}] excludes main", show(b)),
@@ -325,17 +337,70 @@ fn conditional_axis(s: &str) -> Option<Vec<Yaml>> {
 fn matrix_names(job: &Yaml, jid: &str) -> Vec<String> {
     let name = job_name(job, jid);
     let key_re = Regex::new(r"\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}").unwrap();
-    if !key_re.is_match(&name) {
-        return vec![name];
-    }
     if key_re.replace_all(&name, "").contains("${{") {
         return vec![name];
     }
-    let Some(Yaml::Mapping(m)) = get(job, "strategy").and_then(|s| get(s, "matrix")) else {
+    if !key_re.is_match(&name) {
+        // GitHub appends the row to a name that does not use it: `Test (linux)`
+        return match matrix_rows(job) {
+            Some(rows) => {
+                let mut v = vec![name.clone()];
+                v.extend(rows.iter().map(|r| {
+                    let vals: Vec<&str> = r.iter().map(|(_, x)| x.as_str()).collect();
+                    format!("{name} ({})", vals.join(", "))
+                }));
+                v
+            }
+            None => vec![name],
+        };
+    }
+    let Some(rows) = matrix_rows(job) else {
         return vec![name];
     };
+    rows.iter()
+        .map(|r| {
+            key_re
+                .replace_all(&name, |c: &regex::Captures| {
+                    r.iter()
+                        .find(|(k, _)| *k == c[1])
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                })
+                .into_owned()
+        })
+        .collect()
+}
+
+/// The most rows sieve builds; GitHub refuses a matrix of more than 256 jobs,
+/// but counts after `exclude:`.
+const MAX_ROWS: usize = 4096;
+
+/// A matrix value as GitHub writes it into a job name.
+fn cell(v: &Yaml) -> String {
+    match v {
+        Yaml::Bool(b) => b.to_string(),
+        v => py_str(v),
+    }
+}
+
+/// A matrix's rows in key order, or `None` when there is no matrix, it is
+/// computed from an expression, is empty or is larger than [`MAX_ROWS`].
+fn matrix_rows(job: &Yaml) -> Option<Vec<Vec<(String, String)>>> {
+    let Some(Yaml::Mapping(m)) = get(job, "strategy").and_then(|s| get(s, "matrix")) else {
+        return None;
+    };
+    let set = |r: &mut Vec<(String, String)>, k: &str, v: String| match r
+        .iter_mut()
+        .find(|(x, _)| x == k)
+    {
+        Some(e) => e.1 = v,
+        None => r.push((k.to_string(), v)),
+    };
+    let at = |r: &[(String, String)], k: &str| -> Option<String> {
+        r.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone())
+    };
     // the cartesian product of the list-valued keys
-    let mut rows: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
+    let mut rows: Vec<Vec<(String, String)>> = vec![vec![]];
     let mut originals: BTreeSet<String> = BTreeSet::new();
     for (k, v) in m {
         let k = py_str(k);
@@ -345,38 +410,38 @@ fn matrix_names(job: &Yaml, jid: &str) -> Vec<String> {
         let computed;
         let vals = match v {
             Yaml::Sequence(vals) => vals,
-            Yaml::String(s) => match conditional_axis(s) {
-                Some(x) => {
-                    computed = x;
-                    &computed
-                }
-                None => return vec![name], // computed from an expression
-            },
-            _ => return vec![name],
+            Yaml::String(s) => {
+                computed = conditional_axis(s)?; // None: computed from an expression
+                &computed
+            }
+            _ => return None,
         };
         originals.insert(k.clone());
+        if rows.len().saturating_mul(vals.len()) > MAX_ROWS {
+            return None;
+        }
         let mut next = Vec::new();
         for r in &rows {
             for x in vals {
                 let mut r = r.clone();
-                r.insert(k.clone(), py_str(x));
+                set(&mut r, &k, cell(x));
                 next.push(r);
             }
         }
         rows = next;
     }
-    let entry = |e: &Yaml| -> BTreeMap<String, String> {
+    let entry = |e: &Yaml| -> Vec<(String, String)> {
         entries(Some(e))
             .into_iter()
-            .map(|(k, v)| (k, py_str(v)))
+            .map(|(k, v)| (k, cell(v)))
             .collect()
     };
     if let Some(Yaml::Sequence(ex)) = get(&Yaml::Mapping(m.clone()), "exclude") {
         for e in ex.iter().map(entry) {
-            rows.retain(|r| !e.iter().all(|(k, v)| r.get(k) == Some(v)));
+            rows.retain(|r| !e.iter().all(|(k, v)| at(r, k).as_ref() == Some(v)));
         }
     }
-    let includes: Vec<BTreeMap<String, String>> = match get(&Yaml::Mapping(m.clone()), "include") {
+    let includes: Vec<Vec<(String, String)>> = match get(&Yaml::Mapping(m.clone()), "include") {
         Some(Yaml::Sequence(inc)) => inc.iter().map(entry).collect(),
         _ => vec![],
     };
@@ -390,9 +455,11 @@ fn matrix_names(job: &Yaml, jid: &str) -> Vec<String> {
             for r in rows.iter_mut().take(base) {
                 let overwrites = e
                     .iter()
-                    .any(|(k, v)| originals.contains(k) && r.get(k).is_some_and(|x| x != v));
+                    .any(|(k, v)| originals.contains(k) && at(r, k).is_some_and(|x| x != *v));
                 if !overwrites {
-                    r.extend(e.clone());
+                    for (k, v) in &e {
+                        set(r, k, v.clone());
+                    }
                     added = true;
                 }
             }
@@ -401,18 +468,7 @@ fn matrix_names(job: &Yaml, jid: &str) -> Vec<String> {
             }
         }
     }
-    if rows.is_empty() {
-        return vec![name];
-    }
-    rows.iter()
-        .map(|r| {
-            key_re
-                .replace_all(&name, |c: &regex::Captures| {
-                    r.get(&c[1]).cloned().unwrap_or_default()
-                })
-                .into_owned()
-        })
-        .collect()
+    (!rows.is_empty()).then_some(rows)
 }
 
 /// An if: that keeps a job (or step) running: exactly always() or !cancelled(),
@@ -426,8 +482,63 @@ fn unconditional_if(cond: &Yaml) -> bool {
     c == "always()" || c == "!cancelled()"
 }
 
+/// `a['b']` written as `a.b`, the other form of the same expression.
+fn dotted(e: &str) -> String {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"\s*\[\s*['"]([A-Za-z0-9_-]+)['"]\s*\]"#).unwrap())
+        .replace_all(e, ".$1")
+        .into_owned()
+}
+
+/// Whether a step after `i` reads that step's outcome or conclusion.
+fn outcome_read_later(steps: &[&Yaml], i: usize) -> bool {
+    get_nn(steps[i], "id").is_some_and(|sid| {
+        let mut later = String::new();
+        steps[i + 1..].iter().for_each(|s| flatten(s, &mut later));
+        Regex::new(&format!(
+            r"steps\.{}\.(outcome|conclusion)",
+            regex::escape(&py_str(sid))
+        ))
+        .unwrap()
+        .is_match(&later)
+    })
+}
+
+/// The classes `[workflows.job_outputs]` gives a job; a matrix name
+/// (`Test (${{ matrix.label }})`) maps under its base name too.
+fn mapped_classes<'a>(cfg: &'a Config, name: &str) -> Option<&'a Vec<String>> {
+    let base = Regex::new(r"\s*\(.*\)\s*$").unwrap().replace(name, "");
+    let map = &cfg.workflows.job_outputs;
+    map.get(name).or_else(|| map.get(base.as_ref()))
+}
+
+/// A step `if:` that reads an `env` value sieve cannot vouch for. Only a
+/// literal in the step's own `env:` counts: one of the job or the workflow can
+/// be replaced by an earlier step through $GITHUB_ENV.
+fn env_condition_problem(cond: &str, step: &Yaml) -> bool {
+    // `env.NAME`, `env['NAME']`, or any other use (`env.*`, `toJSON(env)`)
+    let read = Regex::new(r"(?i)\benv\b\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*'([^']*)'\s*\])?").unwrap();
+    // text in quotes is not a reference, a quoted index is
+    let quoted = Regex::new(r"(\[\s*'[^']*'\s*\])|'(?:[^']|'')*'").unwrap();
+    let cond = quoted.replace_all(cond, |c: &regex::Captures| {
+        c.get(1)
+            .map_or("''".to_string(), |m| m.as_str().to_string())
+    });
+    let own = entries(get(step, "env"));
+    let bad = read.captures_iter(&cond).any(|c| {
+        let Some(k) = c.get(1).or(c.get(2)) else {
+            return true;
+        };
+        !own.iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case(k.as_str()) && !py_str(v).contains("${{"))
+    });
+    bad
+}
+
 /// Why a never-skip job could be skipped or emptied, if it could (REQ-028).
 fn never_skip_problem(
+    root: &Path,
+    doc: &Yaml,
     state: &Option<Problem>,
     jobs: Option<&Yaml>,
     jid: &str,
@@ -492,7 +603,37 @@ fn never_skip_problem(
             }
         }
     }
-    for st in list(get(job, "steps")) {
+    let steps = yaml_steps(job, root);
+    let steps: Vec<&Yaml> = steps.iter().collect();
+    if steps.is_empty() {
+        return Some((
+            "never-skip-no-steps".into(),
+            "a guard job without steps checks nothing".into(),
+        ));
+    }
+    let ignored = Regex::new(r"\|\|\s*(true|:|exit\s+0)\s*;?\s*$").unwrap();
+    for (i, st) in steps.iter().enumerate() {
+        // one command whose failure is thrown away
+        let run = run_of(st);
+        if run.trim().lines().count() == 1 && ignored.is_match(run.trim()) {
+            return Some((
+                "never-skip-ignored".into(),
+                format!(
+                    "a step of a guard job ignores its failure: `{}`",
+                    run.trim()
+                ),
+            ));
+        }
+        if let Some(s) = blind_shell(st, &[job, doc]) {
+            return Some(("never-skip-shell".into(), s));
+        }
+        if get(st, "continue-on-error").is_some_and(truthy) && !outcome_read_later(&steps, i) {
+            return Some((
+                "never-skip-continue-on-error".into(),
+                "a step of a guard job swallows its failure and no later step reads its outcome"
+                    .into(),
+            ));
+        }
         if let Some(c) = get(st, "if") {
             if !unconditional_if(c) {
                 return Some((
@@ -531,58 +672,677 @@ fn never_skip_problem(
     None
 }
 
-/// A cargo invocation in a gated job that names a package or a manifest.
+/// What one command of a gated job builds.
+#[derive(Clone, Debug, PartialEq)]
+enum Builds {
+    /// `-p X`
+    Package(String),
+    /// a manifest, relative to the directory the command runs in
+    Manifest(String),
+    /// the package of the directory it runs in, or the workspace around it
+    Here,
+    /// sieve does not read the command: it may build any package
+    Anything,
+}
+
+#[derive(Clone)]
 struct CargoBuild {
     file: String,
     jid: String,
     job: String,
     classes: Vec<String>,
-    /// `-p X` / `--package X`: the package name; otherwise the manifest path
-    package: Option<String>,
-    manifest: Option<String>,
-    /// repository-relative working directory of the step ("" = root)
-    wd: String,
+    builds: Builds,
+    /// repository-relative working directory of the command ("" = root), or
+    /// `None` when it is not written as a plain path
+    wd: Option<String>,
+    /// the command as written
+    text: String,
 }
 
-fn cargo_builds(wfs: &[Wf], cfg: &Config) -> Vec<CargoBuild> {
-    let cmd = Regex::new(
-        r"\bcargo\s+(?:\+\S+\s+)?(?:build|run|test|check|clippy|nextest|llvm-cov|kani|miri|bench|doc)\b[^\n;&|]*",
+/// What a command that starts with the word `cargo`, `cross` or `cargo-<x>`
+/// builds; empty when it compiles no package of the repository. Every word
+/// must be one sieve knows, otherwise the answer is [`Builds::Anything`].
+fn command_builds(cmd: &str) -> Vec<Builds> {
+    const NOTHING: &[&str] = &[
+        "add",
+        "audit",
+        "binstall",
+        "clean",
+        "deny",
+        "fetch",
+        "fmt",
+        "generate-lockfile",
+        "help",
+        "info",
+        "init",
+        "locate-project",
+        "login",
+        "logout",
+        "metadata",
+        "new",
+        "owner",
+        "pkgid",
+        "remove",
+        "rm",
+        "search",
+        "tree",
+        "uninstall",
+        "update",
+        "vendor",
+        "version",
+        "vet",
+        "yank",
+    ];
+    const FLAG: &[&str] = &[
+        "--release",
+        "-r",
+        "--locked",
+        "--offline",
+        "--frozen",
+        "--all-targets",
+        "--all-features",
+        "--no-default-features",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--examples",
+        "--benches",
+        "--doc",
+        "--no-run",
+        "--no-fail-fast",
+        "--verbose",
+        "-v",
+        "-vv",
+        "--quiet",
+        "-q",
+        "--keep-going",
+        "--no-deps",
+        "--document-private-items",
+        "--force",
+        "-f",
+        "--lcov",
+        "--html",
+        "--json",
+        "--no-report",
+        "--no-clean",
+        "--summary-only",
+        "--branch",
+    ];
+    const VALUE: &[&str] = &[
+        "--features",
+        "-F",
+        "--target",
+        "--profile",
+        "--bin",
+        "--test",
+        "--example",
+        "--bench",
+        "--jobs",
+        "-j",
+        "--color",
+        "--message-format",
+        "--target-dir",
+        "--output-path",
+        "--root",
+        "--version",
+        "--partition",
+        "--retries",
+        "--test-threads",
+        "-E",
+    ];
+    let words = shell_words(cmd);
+    let mut it = words.iter().map(String::as_str).peekable();
+    let Some(tool) = it.next() else { return vec![] };
+    if tool == "rustc"
+        && words[1..]
+            .iter()
+            .all(|w| w.starts_with('+') || w.starts_with('-') && w.to_lowercase().contains('v'))
+    {
+        return vec![]; // `rustc -vV`, `rustc --version`
+    }
+    if tool != "cargo" {
+        // cross, cargo-nextest, ...: another program, with rules of its own
+        return vec![Builds::Anything];
+    }
+    while let Some(w) = it.next_if(|w| w.starts_with(['+', '-']) && *w != "--version") {
+        if ["--config", "-Z", "-C", "--color"].contains(&w) {
+            it.next(); // takes a value
+        }
+        if w.starts_with("--config") || w.starts_with("-C") {
+            return vec![Builds::Anything]; // other sources, another directory
+        }
+    }
+    let Some(sub) = it.next() else { return vec![] };
+    if NOTHING.contains(&sub) || ["--version", "-V", "--help", "-h", "--list"].contains(&sub) {
+        return vec![];
+    }
+    if !CARGO_BUILD.contains(&sub) || cmd.contains(['$', '`', '\\', '*']) {
+        return vec![Builds::Anything];
+    }
+    if ["nextest", "miri", "kani"].contains(&sub) {
+        it.next_if(|w| ["run", "list", "test", "setup"].contains(w));
+    }
+    let (mut out, mut names) = (vec![], 0);
+    while let Some(w) = it.next() {
+        let (key, joined) = match w.split_once('=') {
+            Some((k, v)) if k.starts_with('-') => (k, Some(v)),
+            _ if w.starts_with("-p") && w.len() > 2 => ("-p", Some(&w[2..])),
+            _ => (w, None),
+        };
+        let mut value = || joined.or_else(|| it.next()).map(str::to_string);
+        match key {
+            "--" => break,
+            "-p" | "--package" => out.extend(value().map(Builds::Package)),
+            "--manifest-path" => out.extend(value().map(Builds::Manifest)),
+            "--path" if sub == "install" => {
+                out.extend(value().map(|d| Builds::Manifest(format!("{d}/Cargo.toml"))));
+            }
+            k if VALUE.contains(&k) => {
+                value();
+            }
+            k if FLAG.contains(&k) => {}
+            // the output goes somewhere else: `> f`, `2>&1`, `2> f`
+            k if k
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with('>') =>
+            {
+                if k.ends_with('>') {
+                    it.next();
+                }
+            }
+            // `cargo test NAME`, `cargo install NAME`
+            k if !k.starts_with('-') && ["test", "t", "bench", "install"].contains(&sub) => {
+                names += 1;
+            }
+            _ => return vec![Builds::Anything],
+        }
+    }
+    match (out.is_empty(), sub == "install" && names > 0) {
+        // a crate of the registry
+        (true, true) => vec![],
+        (true, false) => vec![Builds::Here],
+        _ => out,
+    }
+}
+
+/// The words of a command; blanks in quotes do not end one.
+fn shell_words(cmd: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quote) = (vec![], None::<String>, None);
+    for c in cmd.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                cur.get_or_insert_default();
+            }
+            None if c.is_whitespace() => out.extend(cur.take()),
+            _ => cur.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(cur);
+    out
+}
+
+/// The subcommands of cargo that build.
+const CARGO_BUILD: &[&str] = &[
+    "build", "b", "check", "c", "test", "t", "run", "r", "bench", "clippy", "doc", "d", "rustc",
+    "rustdoc", "nextest", "llvm-cov", "install", "miri", "kani",
+];
+
+const MAX_SCRIPT: usize = 64 * 1024;
+const MAX_COMMANDS: usize = 200;
+
+/// Stands for a character of a comment in [`shell_code`].
+const COMMENT: char = '\u{1}';
+
+/// `run` with every character that only stands in quotes or after a backslash
+/// replaced by a blank, and every one of a comment by [`COMMENT`], at the same
+/// byte positions.
+fn shell_code(run: &str) -> String {
+    let (mut out, mut quote, mut skip, mut comment) = (String::new(), None, false, false);
+    let mut last = '\n';
+    for c in run.chars() {
+        let mut keep = false;
+        if comment && c != '\n' {
+        } else if skip {
+            skip = false;
+        } else if c == '\\' && quote != Some('\'') {
+            skip = true;
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '#' && (last.is_whitespace() || last == ';') {
+            comment = true;
+        } else {
+            comment = false;
+            keep = true;
+        }
+        if keep || c == '\n' {
+            out.push(c);
+        } else {
+            let blank = if comment { COMMENT } else { ' ' };
+            out.extend(std::iter::repeat_n(blank, c.len_utf8()));
+        }
+        last = c;
+    }
+    out
+}
+
+/// The cargo commands of a script, each with the directory it runs in: the
+/// step's, changed by each `cd` before it. A `( .. )` has a directory of its
+/// own. `None` when it cannot be read as a path of the repository.
+fn commands_in(run: &str, wd: &str) -> Vec<(String, Option<String>)> {
+    if run.len() > MAX_SCRIPT {
+        return vec![("a script of more than 64 KiB".into(), None)];
+    }
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    // the command words may stand in quotes, so they are looked up in `run`
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#"(?m)(?:^|[;&|({)]|\b(?:then|do|else|if|elif|while|until|command|builtin|time)\b|!)[ \t]*(?P<cd>cd|pushd|popd)\b|(?:^|[\s;&|({"'/`=])(?P<cargo>(?i:cargo|cross|rustc|kani|wasm-pack|maturin)(?:-[a-z0-9-]+)?(?:\.exe)?|\$\{?CARGO\b\}?)["']?(?:[ \t]|$)|(?:^|[;&|({]|\b(?:then|do|else|if|elif|while|until)\b|!)[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]*[ \t]+)*["']?(?P<any>\$\{\{[^}]*\}\}|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\})["']?(?:[ \t]|$)|(?P<paren>[()])"#,
+        )
+        .unwrap()
+    });
+    let place = |dir: &Option<String>, word: &str| -> Option<String> {
+        let top = [
+            "$GITHUB_WORKSPACE",
+            "${GITHUB_WORKSPACE}",
+            "${{ github.workspace }}",
+        ];
+        let (base, word) = match top.iter().find_map(|v| word.strip_prefix(v)) {
+            Some(rest) => ("", rest.trim_start_matches('/')),
+            None => (dir.as_deref()?, word),
+        };
+        let plain = !word.starts_with(['/', '~', '-']) && !word.contains(['$', '`', '*', '\\']);
+        plain.then(|| crate::repo::norm(base, word)).flatten()
+    };
+    static MOVED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let moved = MOVED.get_or_init(|| {
+        Regex::new(r"(?i)\s(-w|-C|--workdir|--directory|--chdir)\b|\b(set-location|chdir)\b")
+            .unwrap()
+    });
+    static QUOTED_CD: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let quoted_cd = QUOTED_CD.get_or_init(|| Regex::new(r"\b(cd|pushd)\b").unwrap());
+    let code = shell_code(run);
+    // the rest of the command that starts at `from`
+    let rest = |from: usize| -> &str {
+        let b = code.as_bytes();
+        let end = (from..b.len())
+            .find(|&i| match b[i] {
+                b'\n' | b';' | b'|' | b')' | 1 => true,
+                // `2>&1` is one word, `a & b` two commands
+                b'&' => i == 0 || b[i - 1] != b'>',
+                _ => false,
+            })
+            .unwrap_or(b.len());
+        &run[from..end]
+    };
+    // in a loop or a function a `cd` also moves the commands above it
+    static REPEATED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let repeated = REPEATED
+        .get_or_init(|| Regex::new(r"\bdo\b|(\bdone\b)|(\bfunction\b|\(\s*\)\s*\{)").unwrap());
+    let repeated = |before: &str| {
+        let (mut open, mut function) = (0i32, false);
+        for c in repeated.captures_iter(before) {
+            function |= c.get(2).is_some();
+            open += if c.get(1).is_some() { -1 } else { 1 };
+        }
+        function || open > 0
+    };
+    let mut roams = false;
+    let mut dir = place(&Some(String::new()), wd);
+    let (mut stack, mut outer, mut out) = (Vec::new(), Vec::new(), Vec::new());
+    let mut at = 0;
+    while let Some(c) = re.captures_at(run, at) {
+        // each command may look at the whole script again
+        if out.len() >= MAX_COMMANDS {
+            return vec![("a script of more than 200 commands".into(), None)];
+        }
+        at = c.get(0).unwrap().end();
+        if let Some(p) = c.name("paren") {
+            match &code[p.range()] {
+                "(" => outer.push(dir.clone()),
+                ")" => dir = outer.pop().unwrap_or(dir),
+                _ => {}
+            }
+        } else if let Some(m) = c.name("cargo") {
+            // in a comment there is no command; in quotes there may be one
+            if code[m.range()].starts_with(COMMENT) {
+                continue;
+            }
+            let quoted = code[m.range()].trim().is_empty();
+            let text = rest(m.start());
+            at = if quoted {
+                m.end()
+            } else {
+                m.start() + text.len()
+            };
+            // a directory given in front of it, or a `cd` in the same quotes
+            let line = run[..m.start()].rfind('\n').map_or(0, |i| i + 1);
+            let elsewhere = moved.is_match(&run[line..m.start()])
+                || quoted && quoted_cd.is_match(&run[..m.start()]);
+            let place = dir.clone().filter(|_| !elsewhere);
+            out.push((text.trim().to_string(), place));
+        } else if let Some(m) = c.name("any") {
+            // the command itself is a variable or an expression
+            let line = code[..m.start()].rfind('\n').map_or(0, |i| i + 1);
+            let test = code[line..m.start()].rfind("[[") > code[line..m.start()].rfind("]]");
+            // `$SUDO apt-get ..`: the word after it is no command of cargo
+            let next = shell_words(rest(m.end()))
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let other = next.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !CARGO_BUILD.contains(&next.as_str());
+            if !code[m.range()].contains(COMMENT) && !test && !other {
+                out.push((rest(m.start()).trim().to_string(), None));
+            }
+        } else if let Some(m) = c.name("cd") {
+            // the `(` or `{` in front of it was part of this match
+            if code[c.get(0).unwrap().range()].starts_with('(') {
+                outer.push(dir.clone());
+            } else if code[c.get(0).unwrap().range()].starts_with(')') {
+                dir = outer.pop().unwrap_or(dir);
+            }
+            at = m.end();
+            roams |= outer.is_empty() && repeated(&code[..m.start()]);
+            if code[m.range()].trim_matches([' ', COMMENT]).is_empty() {
+                continue; // text in quotes or in a comment
+            }
+            match m.as_str() {
+                "pushd" => stack.push(dir.clone()),
+                "popd" => {
+                    dir = stack.pop().flatten();
+                    continue;
+                }
+                _ => {}
+            }
+            let words = rest(m.end()).replace(['"', '\''], "");
+            let mut words = words
+                .split_whitespace()
+                .filter(|w| !["--", "-P", "-L"].contains(w));
+            dir = match (words.next(), words.next()) {
+                (Some(w), None) => place(&dir, w),
+                _ => None, // `cd` alone goes home; anything else is not read
+            };
+        }
+    }
+    if roams {
+        out.iter_mut().for_each(|(_, d)| *d = None);
+    }
+    out
+}
+
+/// Why a workflow is larger than GitHub runs or sieve reads in reasonable time.
+fn too_large(doc: &Yaml) -> Option<String> {
+    for (jid, job) in entries(get(doc, "jobs")) {
+        let matrix = get(job, "strategy").and_then(|s| get(s, "matrix"));
+        let mut rows = 1usize;
+        for (k, v) in entries(matrix) {
+            let n = list(Some(v)).len().max(1);
+            rows = if ["include", "exclude"].contains(&k.as_str()) {
+                rows.max(n)
+            } else {
+                rows.saturating_mul(n)
+            };
+        }
+        if rows > 256 {
+            return Some(format!("{jid}: a matrix of more than 256 rows"));
+        }
+        let steps = list(get(job, "steps"));
+        if steps.len() > 1000 {
+            return Some(format!("{jid}: more than 1000 steps"));
+        }
+        if steps.iter().any(|s| run_of(s).len() > MAX_SCRIPT) {
+            return Some(format!("{jid}: a script of more than 64 KiB"));
+        }
+    }
+    None
+}
+
+/// A step of a job, or of a composite action of the repository that it uses.
+struct Step {
+    yaml: Yaml,
+    /// The job's `defaults.run` do not reach into an action.
+    in_action: bool,
+    /// It uses a local action sieve cannot read, so anything may run.
+    unread: bool,
+}
+
+/// The steps of a job, those of the repository's own composite actions
+/// included.
+fn all_steps(job: &Yaml, root: &Path) -> Vec<Step> {
+    let step = |yaml: &Yaml, in_action| Step {
+        yaml: yaml.clone(),
+        in_action,
+        unread: false,
+    };
+    let mut out = vec![];
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<Step> = list(get(job, "steps"))
+        .into_iter()
+        .rev()
+        .map(|s| step(s, false))
+        .collect();
+    let repo = crate::repo::Repo {
+        root: root.to_path_buf(),
+        git: false,
+        commit: None,
+        names: None,
+    };
+    while let Some(mut st) = todo.pop() {
+        let uses = get(&st.yaml, "uses").map(py_str).unwrap_or_default();
+        if let Some(dir) = uses.trim().strip_prefix("./") {
+            if seen.insert(dir.to_string()) {
+                let action = ["action.yml", "action.yaml"]
+                    .iter()
+                    .find_map(|f| {
+                        repo.read(&format!("{}/{f}", dir.trim_end_matches('/')))
+                            .ok()
+                    })
+                    .and_then(|t| crate::yaml::value(&t).ok());
+                match action.as_ref().and_then(|a| get(a, "runs")) {
+                    Some(runs) if get(runs, "steps").is_some() => {
+                        todo.extend(
+                            list(get(runs, "steps"))
+                                .into_iter()
+                                .rev()
+                                .map(|s| step(s, true)),
+                        );
+                    }
+                    // a JavaScript or Docker action: a program of its own
+                    _ => st.unread = true,
+                }
+            }
+        }
+        out.push(st);
+    }
+    out
+}
+
+/// The steps of [`all_steps`], as written.
+fn yaml_steps(job: &Yaml, root: &Path) -> Vec<Yaml> {
+    // `if: steps.cache.outputs.cache-hit != 'true'` on a set-up step of an action
+    let hit = Regex::new(
+        r"^\s*(\$\{\{)?\s*steps\.[A-Za-z0-9_-]+\.outputs\.cache-hit\s*[!=]=\s*'true'\s*(\}\})?\s*$",
     )
     .unwrap();
-    let pkg = Regex::new(r#"(?:^|\s)(?:-p|--package)(?:\s+|=)['"]?([^\s'"]+)"#).unwrap();
-    let man = Regex::new(r#"(?:^|\s)--manifest-path(?:\s+|=)['"]?([^\s'"]+)"#).unwrap();
+    all_steps(job, root)
+        .into_iter()
+        .filter(|s| {
+            let cond = get(&s.yaml, "if").map(py_str).unwrap_or_default();
+            !(s.in_action && hit.is_match(&cond) && commands_in(&run_of(&s.yaml), "").is_empty())
+        })
+        .map(|s| s.yaml)
+        .collect()
+}
+
+/// Why the shell of a step does not run its script or hides its failure. A
+/// name without `{0}` is one GitHub runs with the usual flags.
+fn blind_shell(st: &Yaml, defaults: &[&Yaml]) -> Option<String> {
+    let run = run_of(st);
+    let shell = get_nn(st, "shell").map(py_str).or_else(|| {
+        defaults.iter().find_map(|y| {
+            let d = get(y, "defaults").and_then(|d| get(d, "run"));
+            d.and_then(|r| get_nn(r, "shell")).map(py_str)
+        })
+    })?;
+    if run.is_empty() || !shell.contains("{0}") {
+        return None;
+    }
+    let known = Regex::new(
+        r"\b(bash|sh|zsh|dash|pwsh|powershell|python[0-9.]*|perl|node|ruby|cmd|nu|msys2)\b",
+    )
+    .unwrap();
+    let posix = Regex::new(r"\b(ba|z|da)?sh\b").unwrap();
+    let stops = Regex::new(r"\s-[A-Za-z]*e[A-Za-z]*\b|\berrexit\b").unwrap();
+    let dry = Regex::new(r"\s-[a-z]*n[a-z]*\s|\bnoexec\b").unwrap();
+    let bad = !known.is_match(&shell)
+        || dry.is_match(&shell)
+        || posix.is_match(&shell) && !stops.is_match(&shell) && !run.contains("set -e");
+    bad.then(|| format!("`shell: {shell}` does not run the script, or goes on after a failure"))
+}
+
+/// A note for each step of a mapped or guard job that can never run, or runs
+/// only for some events or matrix rows. Not a failure: often it is meant so.
+fn never_run(wfs: &[Wf], cfg: &Config) -> Vec<String> {
     let mut out = vec![];
     for wf in wfs {
         for (jid, job) in entries(get(&wf.doc, "jobs")) {
             let name = job_name(job, &jid);
-            let Some(classes) = cfg.workflows.job_outputs.get(&name) else {
-                continue; // ungated: it always runs
+            let guard = &cfg.workflows.never_skip_jobs;
+            if mapped_classes(cfg, &name).is_none()
+                && !guard.contains(&name)
+                && !guard.contains(&jid)
+            {
+                continue;
+            }
+            for (i, st) in list(get(job, "steps")).iter().enumerate() {
+                let c = get(st, "if").map(py_str).unwrap_or_default().to_lowercase();
+                let c = c
+                    .trim()
+                    .trim_start_matches("${{")
+                    .trim_end_matches("}}")
+                    .trim();
+                // a condition of the event can leave the step out of every pull request
+                let event = c.contains("github.") || c.contains("matrix.") || c.contains("inputs.");
+                let never = ["false", "0", "''", "null"].contains(&c);
+                if never || event {
+                    let what = if never { "never runs" } else { "may not run" };
+                    let label = get_nn(st, "name")
+                        .map(py_str)
+                        .unwrap_or_else(|| i.to_string());
+                    out.push(format!(
+                        "    {what:<14} {name}: step {label} has `if: {c}`  [{}]",
+                        wf.file
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The names `[alias]` of the repository's cargo configuration defines.
+fn cargo_aliases(root: &Path) -> BTreeSet<String> {
+    let repo = crate::repo::Repo {
+        root: root.to_path_buf(),
+        git: false,
+        commit: None,
+        names: None,
+    };
+    [".cargo/config.toml", ".cargo/config"]
+        .iter()
+        .filter_map(|f| repo.read(f).ok()?.parse::<toml::Table>().ok())
+        .filter_map(|t| t.get("alias")?.as_table().cloned())
+        .flat_map(|t| t.into_iter().map(|(k, _)| k))
+        .collect()
+}
+
+fn cargo_builds(wfs: &[Wf], cfg: &Config, root: &Path) -> Vec<CargoBuild> {
+    let aliases = cargo_aliases(root);
+    let mut out: Vec<CargoBuild> = vec![];
+    let mut seen = BTreeSet::new();
+    for wf in wfs {
+        for (jid, job) in entries(get(&wf.doc, "jobs")) {
+            let name = job_name(job, &jid);
+            // What can skip the job is what its `if:` reads; the map may list
+            // more. An `if:` of another form fails gate (b).
+            let read = get(job, "if").and_then(|c| parse_gate_if(&py_str(c)).ok());
+            let classes = match (mapped_classes(cfg, &name), read) {
+                (_, Some((_, outs))) => outs,
+                (Some(m), None) => m.clone(),
+                (None, None) => continue, // ungated: it always runs
             };
-            let job_wd = get(job, "defaults")
-                .and_then(|d| get(d, "run"))
-                .and_then(|r| get(r, "working-directory"))
-                .map(py_str);
-            for st in list(get(job, "steps")) {
-                let run = run_of(st);
+            let job_wd = [job, &wf.doc].into_iter().find_map(|y| {
+                get(y, "defaults")
+                    .and_then(|d| get(d, "run"))
+                    .and_then(|r| get(r, "working-directory"))
+                    .map(py_str)
+            });
+            let mut steps = all_steps(job, root);
+            if has(job, "uses") {
+                // a called workflow has jobs of its own
+                steps.push(Step {
+                    yaml: job.clone(),
+                    in_action: true,
+                    unread: true,
+                });
+            }
+            for step in &steps {
+                let st = &step.yaml;
+                // a backslash at the end of a line continues the command
+                let run = run_of(st).replace("\\\r\n", " ").replace("\\\n", " ");
                 let wd = get(st, "working-directory")
                     .map(py_str)
-                    .or_else(|| job_wd.clone())
+                    .or_else(|| job_wd.clone().filter(|_| !step.in_action))
                     .unwrap_or_default();
-                for m in cmd.find_iter(&run) {
-                    let mk = |package: Option<String>, manifest: Option<String>| CargoBuild {
-                        file: wf.file.clone(),
-                        jid: jid.clone(),
-                        job: name.clone(),
-                        classes: classes.clone(),
-                        package,
-                        manifest,
-                        wd: wd.clone(),
-                    };
-                    for c in pkg.captures_iter(m.as_str()) {
-                        out.push(mk(Some(c[1].to_string()), None));
+                let mut found = commands_in(&run, &wd);
+                let uses = get(st, "uses").map(py_str).unwrap_or_default();
+                if !uses.is_empty() {
+                    // an action that is given a command to run
+                    for (_, v) in entries(get(st, "with")) {
+                        let v = py_str(v);
+                        let given = commands_in(&v, "").into_iter();
+                        // a tool named alone, as in `tool: cargo-nextest`, is not run
+                        let run = |t: &str| !t.starts_with('$') && t.contains(char::is_whitespace);
+                        found.extend(given.filter(|(t, _)| run(t)));
                     }
-                    for c in man.captures_iter(m.as_str()) {
-                        out.push(mk(None, Some(c[1].to_string())));
+                }
+                if step.unread || uses.starts_with("actions-rs/cargo@") {
+                    found.push((format!("uses: {uses}"), None));
+                }
+                for (text, dir) in found {
+                    let aliased = shell_words(&text)
+                        .iter()
+                        .skip(1)
+                        .any(|w| aliases.contains(w));
+                    let builds = if aliased {
+                        vec![Builds::Anything]
+                    } else {
+                        command_builds(&text)
+                    };
+                    for builds in builds {
+                        // the same command again says nothing new
+                        if seen.insert((
+                            wf.file.clone(),
+                            jid.clone(),
+                            format!("{builds:?}"),
+                            dir.clone(),
+                        )) {
+                            out.push(CargoBuild {
+                                file: wf.file.clone(),
+                                jid: jid.clone(),
+                                job: name.clone(),
+                                classes: classes.clone(),
+                                builds,
+                                wd: dir.clone(),
+                                text: text.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -616,6 +1376,8 @@ fn cross_class_check(r: &mut Report, builds: &[CargoBuild], root: &Path, cfg: &C
     let repo = crate::repo::Repo {
         root: root.to_path_buf(),
         git: root.join(".git").exists(),
+        commit: None,
+        names: None,
     };
     let tracked = match repo.tracked() {
         Ok(t) => t,
@@ -648,20 +1410,24 @@ fn cross_class_check(r: &mut Report, builds: &[CargoBuild], root: &Path, cfg: &C
             )
         }
     };
+    let every: Vec<String> = tracked
+        .iter()
+        .filter(|f| crate::repo::basename(f) == "Cargo.toml")
+        .cloned()
+        .collect();
+    let mut closures: BTreeMap<String, Result<Vec<String>, String>> = BTreeMap::new();
     for b in builds {
         r.n += 1;
         let ctx = format!("cross-class {}", b.job);
-        let what = b.package.as_ref().map_or_else(
-            || format!("--manifest-path {}", b.manifest.as_deref().unwrap_or("")),
-            |p| format!("-p {p}"),
-        );
-        if what.contains("${{") || b.wd.contains("${{") {
+        let what = &b.text;
+        // a directory that is not there is made by the job: not a path to check
+        let wd = b.wd.clone().filter(|d| d.is_empty() || repo.is_dir(d));
+        let unread = |r: &mut Report| {
             r.fail("d", &ctx, &b.file, &b.jid, "cross-class-not-literal",
-                format!("`{what}` (working directory `{}`) is an expression; the package it builds cannot be checked", b.wd));
-            continue;
-        }
-        let manifests: Vec<String> = match (&b.package, &b.manifest) {
-            (Some(p), _) => {
+                format!("`{what}`: sieve cannot read which package it builds, so it may be any, and a class of this job skips some; write the command with `-p <name>` and plain words"));
+        };
+        let manifests: Vec<String> = match (&b.builds, &wd) {
+            (Builds::Package(p), _) => {
                 // `-p name@1.2.3` / `-p name:1.2.3` name a version of the same package
                 let name = p.split(['@', ':']).next().unwrap_or(p);
                 match packages.get(name) {
@@ -679,44 +1445,72 @@ fn cross_class_check(r: &mut Report, builds: &[CargoBuild], root: &Path, cfg: &C
                     }
                 }
             }
-            (None, Some(m)) => {
-                let base = b.wd.trim_start_matches("./").trim_end_matches('/');
-                match crate::repo::norm(base, m) {
-                    Some(p) => vec![p],
-                    None => {
-                        r.fail(
-                            "d",
-                            &ctx,
-                            &b.file,
-                            &b.jid,
-                            "cross-class-unresolved",
-                            format!("`{what}` leaves the repository"),
-                        );
-                        continue;
-                    }
+            (Builds::Manifest(m), Some(d)) => match crate::repo::norm(d, m) {
+                Some(p) => vec![p],
+                None => {
+                    r.fail(
+                        "d",
+                        &ctx,
+                        &b.file,
+                        &b.jid,
+                        "cross-class-unresolved",
+                        format!("`{what}` leaves the repository"),
+                    );
+                    continue;
                 }
+            },
+            (Builds::Here, Some(d)) => {
+                // cargo takes the nearest manifest upward
+                let mut d = d.clone();
+                while !d.is_empty() && !repo.is_file(&format!("{d}/Cargo.toml")) {
+                    d = crate::repo::dirname(&d).to_string();
+                }
+                crate::repo::norm(&d, "Cargo.toml")
+                    .filter(|m| repo.is_file(m))
+                    .into_iter()
+                    .collect()
             }
-            (None, None) => continue,
+            (Builds::Anything, _) | (_, None) => every.clone(),
         };
-        // What the command builds is the package's full Cargo closure as sieve
-        // derives it for a root (all targets, dev-dependencies, path deps,
-        // literal reads), not just its manifest. Every claim of that closure
-        // must be covered by one of the job's classes. A package name shared
-        // by several manifests needs each closure covered.
-        let covered = |p: &str| {
-            b.classes
-                .iter()
-                .any(|c| graph.get(c).is_some_and(|g| g.claims_path(p)))
+        // The job is skipped only for a path that every class it reads leaves
+        // out: listed in its `not_read` (or inert) and not claimed. What the
+        // command builds is the package's full Cargo closure as sieve derives
+        // it for a root (all targets, dev-dependencies, path deps, literal
+        // reads), not just its manifest.
+        let skipped = |p: &str| {
+            let under = |l: &String| {
+                crate::graph::claimed(p, std::iter::once(l))
+                    || (p.ends_with('/') && l.starts_with(p))
+            };
+            let inert = cfg.inert_files.iter().chain(&cfg.inert_prefixes).any(under);
+            b.classes.iter().all(|c| {
+                let claims = graph.get(c).is_some_and(|g| g.claims_path(p));
+                let listed = cfg
+                    .classes
+                    .iter()
+                    .any(|k| &k.name == c && k.not_read.iter().any(under));
+                !claims && (listed || inert)
+            })
         };
-        let mut unclaimed: Vec<String> = vec![];
+        let mut lost: Vec<String> = vec![];
         let mut failed_closure = None;
         for m in &manifests {
-            match built_closure(&repo, cfg, m) {
-                Ok(claims) => unclaimed.extend(claims.into_iter().filter(|c| !covered(c))),
-                Err(e) => failed_closure = Some(format!("{m}: {e}")),
+            let c = closures
+                .entry(m.clone())
+                .or_insert_with(|| built_closure(&repo, cfg, m));
+            match c {
+                Ok(claims) => lost.extend(claims.iter().filter(|c| skipped(c)).cloned()),
+                Err(e) => {
+                    lost.extend(Some(m.clone()).filter(|m| skipped(m)));
+                    failed_closure = Some(format!("{m}: {e}"));
+                }
             }
         }
-        if let Some(e) = failed_closure {
+        if b.builds == Builds::Anything || wd.is_none() && !matches!(b.builds, Builds::Package(_)) {
+            if !lost.is_empty() {
+                unread(r);
+            }
+        } else if let Some(e) = failed_closure {
             r.fail(
                 "d",
                 &ctx,
@@ -725,17 +1519,17 @@ fn cross_class_check(r: &mut Report, builds: &[CargoBuild], root: &Path, cfg: &C
                 "cross-class-unresolved",
                 format!("`{what}`: the closure it builds cannot be derived ({e})"),
             );
-        } else if unclaimed.is_empty() {
+        } else if lost.is_empty() {
             r.text.push(format!(
                 "    claims         {} builds {what}  [{}]",
                 b.job, b.file
             ));
         } else {
-            unclaimed.sort();
-            unclaimed.dedup();
-            let shown: Vec<&String> = unclaimed.iter().take(5).collect();
+            lost.sort();
+            lost.dedup();
+            let shown: Vec<&String> = lost.iter().take(5).collect();
             r.fail("d", &ctx, &b.file, &b.jid, "cross-class-build",
-                format!("runs `{what}` but its classes {:?} do not claim {} input(s) it builds, e.g. {:?}; a change there would skip this job", b.classes, unclaimed.len(), shown));
+                format!("runs `{what}` but its classes {:?} do not claim {} input(s) it builds and list them in not_read or [inert], e.g. {shown:?}; a change there would skip this job", b.classes, lost.len()));
         }
     }
 }
@@ -953,6 +1747,79 @@ fn classifier_wiring(wf: &Yaml, cjid: &str, cfg_path: &str, merge_group: bool) -
             ));
         }
     }
+    // `run:` is checked as bash reads it, from the repository root
+    let defaults = |y: &Yaml, k: &str| {
+        get(y, "defaults")
+            .and_then(|d| get(d, "run"))
+            .and_then(|r| get_nn(r, k))
+            .map(py_str)
+    };
+    for (k, ok) in [
+        (
+            "shell",
+            &[
+                "bash",
+                "sh",
+                "bash -e {0}",
+                "sh -e {0}",
+                "bash --noprofile --norc -eo pipefail {0}",
+            ][..],
+        ),
+        (
+            "working-directory",
+            &[".", "./", "${{ github.workspace }}"][..],
+        ),
+    ] {
+        let v = get_nn(st, k)
+            .map(py_str)
+            .or_else(|| defaults(job, k))
+            .or_else(|| defaults(wf, k));
+        if let Some(v) = v.filter(|v| !ok.contains(&v.trim())) {
+            probs.push(format!("{cjid}: classifier step runs with `{k}: {v}`"));
+        }
+    }
+    // it must look at the pull request's own files
+    let own = Regex::new(r"(?i)github\s*\.\s*(sha|ref|head_ref|event\s*\.\s*pull_request\s*\.\s*head\s*\.\s*(sha|ref))\b|^refs/pull/").unwrap();
+    let base = Regex::new(r"(?i)\bbase\b|\bbase_ref\b|\bvars\b|\binputs\b").unwrap();
+    let own_repo = Regex::new(
+        r"(?i)^\$\{\{\s*github\.(repository|event\.pull_request\.head\.repo\.full_name)\s*\}\}$",
+    )
+    .unwrap();
+    let moves = Regex::new(r"\bgit\b[^\n;&|]*\s(checkout|switch|reset|restore|pull)\b").unwrap();
+    for s in list(get(job, "steps")) {
+        let with = |k: &str| {
+            get_nn(s, "with")
+                .and_then(|w| get_nn(w, k))
+                .map(py_str)
+                .filter(|v| !v.is_empty())
+        };
+        let uses = get(s, "uses").map(py_str).unwrap_or_default();
+        let here = with("path").is_none_or(|p| [".", "./"].contains(&p.trim()));
+        if uses.to_lowercase().starts_with("actions/checkout@") && here {
+            let other = with("ref").filter(|r| !own.is_match(r) || base.is_match(r));
+            if let Some(r) = other.or(with("repository").filter(|r| !own_repo.is_match(r))) {
+                probs.push(format!(
+                    "{cjid}: the classifier's checkout is of `{r}`, not of the pull request"
+                ));
+            }
+        }
+        if moves.is_match(&run_of(s)) {
+            probs.push(format!(
+                "{cjid}: a step of the classifier job moves the checkout: `{}`",
+                run_of(s).trim()
+            ));
+        }
+    }
+    // a step before it can set these for the rest of the job
+    let mut all = String::new();
+    flatten(job, &mut all);
+    for k in ["GATE_PROBE_FILES", "SIEVE_FAULT"] {
+        if all.contains(k) {
+            probs.push(format!(
+                "{cjid}: the classifier job mentions {k}, which replaces what sieve classifies"
+            ));
+        }
+    }
     if get_nn(st, "id").is_none() {
         probs.push(format!(
             "{cjid}: classifier step has no id, so no output can be wired to it"
@@ -1081,7 +1948,13 @@ struct Skip {
 ///  - the classifier step: exact `run:`/`env:`, no `if:`/`continue-on-error`
 ///    on step or job, no EVENT_NAME/BASE_SHA/GATE_PROBE_FILES in job- or
 ///    workflow-level env.
-fn job_skip_state(cfg: &Config, wf: &Wf, jid: &str, required_jids: &BTreeSet<String>) -> Skip {
+fn job_skip_state(
+    root: &Path,
+    cfg: &Config,
+    wf: &Wf,
+    jid: &str,
+    required_jids: &BTreeSet<String>,
+) -> Skip {
     let skippable = |code: &'static str, msg: String, used: Vec<(String, String)>| Skip {
         problem: Some((code, msg)),
         used,
@@ -1109,18 +1982,25 @@ fn job_skip_state(cfg: &Config, wf: &Wf, jid: &str, required_jids: &BTreeSet<Str
             used,
         );
     }
-    let steps = list(get(job, "steps"));
+    let steps = yaml_steps(job, root);
+    let steps: Vec<&Yaml> = steps.iter().collect();
     // Contexts are case-insensitive and also read by index (needs['x']).
     let step_if = Regex::new(
-        r"(?i)\bneeds\s*[.\[]|\bsteps\s*(\.\s*[A-Za-z0-9_-]+|\[[^\]]*\])\s*\.\s*outputs\b|\btojson\s*\(\s*(needs|steps)\s*\)",
+        r"(?i)\bneeds\s*[.\[]|\bsteps\s*(\.\s*([A-Za-z0-9_-]+|\*)|\[[^\]]*\])\s*\.\s*(outputs\b|\*)|\btojson\s*\(\s*(needs|steps|vars|github\s*\)|github\s*\.\s*event\b)|\bhashfiles\s*\(|\bvars\s*[.\[]|\bpull_request\s*\.\s*(labels|title|body|draft|assignees|milestone)\b",
     )
+    .unwrap();
+    let ids: Vec<String> = cls.keys().map(|c| regex::escape(c)).collect();
+    let needs_output = Regex::new(&format!(
+        r"(?i)\bneeds\s*\.\s*(({})\b|\*)[^}}]*\boutputs\b|\btojson\s*\(\s*needs",
+        ids.join("|")
+    ))
     .unwrap();
     for (i, st) in steps.iter().enumerate() {
         let label = get_nn(st, "name")
             .map(py_str)
             .unwrap_or_else(|| i.to_string());
         let sif = get(st, "if").map(py_str).unwrap_or_default();
-        if step_if.is_match(&sif) {
+        if step_if.is_match(&dotted(&sif)) || env_condition_problem(&sif, st) {
             return skippable(
                 "step-if-output",
                 format!(
@@ -1129,17 +2009,32 @@ fn job_skip_state(cfg: &Config, wf: &Wf, jid: &str, required_jids: &BTreeSet<Str
                 used,
             );
         }
-        if has(st, "continue-on-error") {
-            let observed = get_nn(st, "id").is_some_and(|sid| {
-                let mut later = String::new();
-                steps[i + 1..].iter().for_each(|s| flatten(s, &mut later));
-                Regex::new(&format!(
-                    r"steps\.{}\.(outcome|conclusion)",
-                    regex::escape(&py_str(sid))
-                ))
-                .unwrap()
-                .is_match(&later)
-            });
+        if let Some(s) = blind_shell(st, &[job, &wf.doc]) {
+            return skippable("step-shell", format!("step {label}: {s}"), used);
+        }
+        // the step can end early, and green, on a value the classifier wrote
+        let mut read = String::new();
+        for y in ["run", "env", "with", "working-directory", "shell"]
+            .iter()
+            .filter_map(|k| get(st, k))
+        {
+            flatten(y, &mut read);
+        }
+        // a variable of the job reaches every step
+        get(job, "env")
+            .into_iter()
+            .for_each(|y| flatten(y, &mut read));
+        if cond.is_some() && needs_output.is_match(&dotted(&read)) {
+            return skippable(
+                "step-reads-output",
+                format!(
+                    "step {label} reads an output of the classifier: whether the job checks anything is for its `if:` alone"
+                ),
+                used,
+            );
+        }
+        if get(st, "continue-on-error").is_some_and(|c| truthy(c) && py_str(c) != "false") {
+            let observed = outcome_read_later(&steps, i);
             let exempt = cfg.workflows.coe_exempt.contains_key(&format!(
                 "{}:{jid}:{}",
                 wf.file,
@@ -1197,17 +2092,7 @@ fn job_skip_state(cfg: &Config, wf: &Wf, jid: &str, required_jids: &BTreeSet<Str
                 );
             }
         }
-        // a matrix name (`Test (${{ matrix.label }})`) maps under its base name too
-        let base = Regex::new(r"\s*\(.*\)\s*$")
-            .unwrap()
-            .replace(&name, "")
-            .into_owned();
-        let Some(allowed) = cfg
-            .workflows
-            .job_outputs
-            .get(&name)
-            .or_else(|| cfg.workflows.job_outputs.get(&base))
-        else {
+        let Some(allowed) = mapped_classes(cfg, &name) else {
             return skippable(
                 "job-not-mapped",
                 "gated by the classifier but not on the hand-maintained [workflows.job_outputs] map"
@@ -1303,878 +2188,6 @@ fn job_skip_state(cfg: &Config, wf: &Wf, jid: &str, required_jids: &BTreeSet<Str
     }
 }
 
-// ------------------------------------------------- REQ-030 leaf-workflow scope
-
-/// Job keys that decide whether the job, or a job that needs it, runs.
-const GATING_KEYS: &[&str] = &[
-    "if",
-    "needs",
-    "continue-on-error",
-    "strategy",
-    "uses",
-    "outputs",
-];
-
-fn needs_of(job: &Yaml) -> Vec<String> {
-    match get(job, "needs") {
-        None | Some(Yaml::Null) => vec![],
-        Some(Yaml::Sequence(a)) => a.iter().map(py_str).collect(),
-        Some(other) => vec![py_str(other)],
-    }
-}
-
-fn on_of(wf: &Yaml) -> Option<&Yaml> {
-    match wf {
-        Yaml::Mapping(h) => h
-            .iter()
-            .find(|(k, _)| matches!(k, Yaml::Bool(true)))
-            .map(|(_, v)| v),
-        _ => None,
-    }
-    .or_else(|| get(wf, "on"))
-}
-
-/// A YAML merge key anywhere below `y`: `get` does not follow it, so a gating
-/// key could hide behind one.
-fn has_merge_key(y: &Yaml) -> bool {
-    match y {
-        Yaml::Mapping(h) => h.iter().any(|(k, v)| key_is(k, "<<") || has_merge_key(v)),
-        Yaml::Sequence(a) => a.iter().any(has_merge_key),
-        _ => false,
-    }
-}
-
-/// The steps that carry an `if:` or `continue-on-error:`: the `if:` of each,
-/// and the whole step where it has `continue-on-error:` (moving a command into
-/// or out of such a step changes whether its failure fails the job).
-fn step_gates(job: &Yaml) -> Vec<(Option<&Yaml>, Option<&Yaml>)> {
-    list(get(job, "steps"))
-        .into_iter()
-        .filter(|s| has(s, "if") || has(s, "continue-on-error"))
-        .map(|s| (get(s, "if"), has(s, "continue-on-error").then_some(s)))
-        .collect()
-}
-
-/// A step `if:` that reads a context an edit (or another job) can change:
-/// anything but `github`, `runner` and the status functions. Contexts are
-/// case-insensitive and also read as `needs['x']` or `toJSON(needs)`.
-// Every `uses:` value anywhere below `y` (as parsed YAML, so a quoted
-// key or a folded scalar is seen).
-fn collect_uses(y: &Yaml, out: &mut Vec<String>) {
-    match y {
-        Yaml::Mapping(h) => {
-            for (k, v) in h {
-                if key_is(k, "uses") {
-                    out.push(py_str(v).trim().to_string());
-                }
-                collect_uses(v, out);
-            }
-        }
-        Yaml::Sequence(a) => a.iter().for_each(|v| collect_uses(v, out)),
-        _ => {}
-    }
-}
-
-/// sieve#37: whether `y` reads the `needs` context. A context is read only
-/// inside `${{ … }}`, or in an `if:` value (an expression without the
-/// braces), so a shell comment saying "needs" does not count. An unclosed
-/// `${{` counts as reading it (fails closed). Keys in `skip` are ignored at
-/// the top level only (a job's own `needs:` list, and its `if:` where that
-/// is checked elsewhere).
-fn reads_needs(y: &Yaml, skip: &[&str]) -> bool {
-    fn expr_reads(s: &str) -> bool {
-        let word = Regex::new(r"(?i)\bneeds\b").unwrap();
-        let mut rest = s;
-        while let Some(i) = rest.find("${{") {
-            let after = &rest[i + 3..];
-            // The closing `}}` outside a '...' literal ('' escapes a quote),
-            // as GitHub reads it; none means unclosed, which counts.
-            let b = after.as_bytes();
-            let (mut k, mut in_str, mut end) = (0, false, None);
-            while k < b.len() {
-                match (in_str, b[k]) {
-                    (true, b'\'') if b.get(k + 1) == Some(&b'\'') => k += 1,
-                    (_, b'\'') => in_str = !in_str,
-                    (false, b'}') if b.get(k + 1) == Some(&b'}') => {
-                        end = Some(k);
-                        break;
-                    }
-                    _ => {}
-                }
-                k += 1;
-            }
-            let Some(j) = end else {
-                return true;
-            };
-            if word.is_match(&after[..j]) {
-                return true;
-            }
-            rest = &after[j + 2..];
-        }
-        false
-    }
-    fn walk(y: &Yaml, skip: &[&str]) -> bool {
-        match y {
-            Yaml::Mapping(h) => h.iter().any(|(k, v)| {
-                if skip.iter().any(|s| key_is(k, s)) {
-                    return false;
-                }
-                if key_is(k, "if") {
-                    return Regex::new(r"(?i)\bneeds\b").unwrap().is_match(&py_str(v));
-                }
-                walk(v, &[])
-            }),
-            Yaml::Sequence(a) => a.iter().any(|v| walk(v, &[])),
-            other => expr_reads(&py_str(other)),
-        }
-    }
-    walk(y, skip)
-}
-
-/// `get` with the key matched without case (action inputs are case-insensitive).
-fn get_ci<'a>(y: &'a Yaml, name: &str) -> Option<&'a Yaml> {
-    match y {
-        Yaml::Mapping(h) => h
-            .iter()
-            .find(|(k, _)| py_str(k).eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
-            .filter(|v| !matches!(v, Yaml::Null)),
-        _ => None,
-    }
-}
-
-/// sieve#36: each step's local `uses:` values, rewritten through the job's
-/// earlier same-repository `actions/checkout` steps: after a checkout with
-/// `with: path: gale`, `./gale/.github/actions/x` is the repository's own
-/// `./.github/actions/x`. Fails closed (Err) on a local `uses:` under a path
-/// checked out from another repository, after a checkout whose path is an
-/// expression, or when another repository was checked out at the root. The
-/// job-level `uses:` (a reusable workflow) is returned as is.
-fn checkout_seeds(
-    job: &Yaml,
-    wf_default_wd: &str,
-    wf_default_shell: Option<&str>,
-    wf_env: &[(String, String)],
-) -> Result<Vec<Vec<String>>, String> {
-    // the shell a `run:` step without its own gets (sieve#41)
-    let job_shell = get(job, "defaults")
-        .and_then(|d| get(d, "run"))
-        .and_then(|r| get_ci(r, "shell"))
-        .map(py_str);
-    let runs_on = get(job, "runs-on")
-        .map(|r| {
-            let mut s = String::new();
-            flatten(r, &mut s);
-            if s.is_empty() {
-                py_str(r)
-            } else {
-                s
-            }
-        })
-        .unwrap_or_default();
-    // the working directory a `run:` step without its own gets
-    let default_wd = get(job, "defaults")
-        .and_then(|d| get(d, "run"))
-        .and_then(|r| get_ci(r, "working-directory"))
-        .map(py_str)
-        .unwrap_or_else(|| wf_default_wd.to_string());
-    fn norm(p: &str) -> String {
-        p.split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .collect::<Vec<_>>()
-            .join("/")
-    }
-    let mut out = Vec::new();
-    if let Some(u) = get(job, "uses") {
-        out.push(vec![py_str(u).trim().to_string()]);
-    }
-    // checkout path -> checked out from this repository?
-    let mut paths: BTreeMap<String, bool> = BTreeMap::new();
-    let mut unknown = false;
-    let drive = Regex::new(r"^([A-Za-z]:|//)").unwrap();
-    let path_key = Regex::new(
-        r"(?i)^(path|paths|dest|destination|dir|directory|target|working-directory|output|out|into|location|cwd|folder|root)$|-(dir|path|paths|directory|folder|root)$",
-    )
-    .unwrap();
-    for st in list(get(job, "steps")) {
-        let own = get(st, "uses").map(|u| py_str(u).trim().to_string());
-        let action = own
-            .as_deref()
-            .map(|u| u.split('@').next().unwrap_or("").to_ascii_lowercase())
-            .unwrap_or_default();
-        if action == "actions/checkout" {
-            let with = get(st, "with");
-            // inputs spelled twice in different case: which one GitHub uses is not
-            // modelled, so the checkout is not either
-            let mut seen_keys = BTreeSet::new();
-            if entries(with)
-                .into_iter()
-                .any(|(k, _)| !k.is_ascii() || !seen_keys.insert(k.to_ascii_lowercase()))
-            {
-                unknown = true;
-            }
-            // action inputs are matched without case, as GitHub does
-            let path = with
-                .and_then(|w| get_ci(w, "path"))
-                .map(py_str)
-                .unwrap_or_default();
-            let repo = with.and_then(|w| get_ci(w, "repository")).map(py_str);
-            if path.contains("${{") || path.contains('\\') || path.split('/').any(|c| c == "..") {
-                unknown = true;
-            }
-            // another ref of this repository puts other action code there
-            let pinned = with.and_then(|w| get_ci(w, "ref")).is_some();
-            let same = !pinned
-                && match repo.as_deref().map(str::trim) {
-                    None => true,
-                    Some(r) => {
-                        let r: String = r.chars().filter(|c| !c.is_whitespace()).collect();
-                        r == "${{github.repository}}"
-                    }
-                };
-            paths.insert(norm(&path), same);
-        } else if action.contains("checkout") {
-            // a checkout sieve cannot model (a fork, a wrapper)
-            unknown = true;
-        }
-        let mut seeds = Vec::new();
-        collect_uses(st, &mut seeds);
-        let mut step = Vec::new();
-        for s in seeds {
-            let Some(local) = s.strip_prefix("./") else {
-                step.push(s);
-                continue;
-            };
-            if unknown {
-                return Err(format!(
-                    "`uses: {s}` follows a checkout sieve cannot model (a path from an expression or with `..`, or a checkout action other than actions/checkout)"
-                ));
-            }
-            if local.split('/').any(|c| c == "..") {
-                return Err(format!("`uses: {s}` has a `..` segment"));
-            }
-            let rest = norm(local);
-            let under = paths
-                .iter()
-                .filter(|(p, _)| {
-                    !p.is_empty() && (rest == **p || rest.starts_with(&format!("{p}/")))
-                })
-                .max_by_key(|(p, _)| p.len());
-            match under {
-                Some((p, true)) => {
-                    step.push(format!("./{}", rest[p.len()..].trim_start_matches('/')))
-                }
-                Some((p, false)) => {
-                    return Err(format!(
-                        "`uses: {s}` is under `{p}`, which a step checked out from another repository or ref, or rewrote"
-                    ))
-                }
-                None if paths.get("") == Some(&false) => {
-                    return Err(format!(
-                        "`uses: {s}` is local, but another repository was checked out at the workspace root"
-                    ))
-                }
-                None => step.push(s),
-            }
-        }
-        // A later step that may rewrite a checked-out path makes it untrusted:
-        // a `run:` that names it, or runs in it (its `working-directory:`, or
-        // the job's or workflow's `defaults.run.working-directory`), with a
-        // file or git command; any other action with an input pointing at,
-        // under or above it. A path-like value sieve cannot place (`..`, an
-        // expression, an absolute path) counts as touching every path. (The
-        // workspace root is not tracked this way: a step that rewrites the
-        // root is a limit for every local `uses:`.)
-        let unplaceable = |v: &str| {
-            let v = v.trim().replace('\\', "/");
-            v.contains("${")
-                || v.split('/').any(|c| c == "..")
-                || v.starts_with('/')
-                || drive.is_match(&v)
-                || (v.starts_with('~') && !v.starts_with("~/."))
-        };
-        // `v` (one path per line) at or under `p`; for a path-like input also
-        // above it (`.` or a parent replaces it too)
-        let hits = |v: &str, p: &str, pathlike: bool| {
-            v.lines().filter(|l| !l.trim().is_empty()).any(|l| {
-                // `\` separates on Windows runners; macOS and Windows paths
-                // ignore case
-                let l = norm(
-                    &l.trim()
-                        .replace('\\', "/")
-                        .trim_start_matches("$GITHUB_WORKSPACE")
-                        .trim_start_matches('/')
-                        .to_lowercase(),
-                );
-                let p = p.to_lowercase();
-                let p = p.as_str();
-                l == p
-                    || l.starts_with(&format!("{p}/"))
-                    || (pathlike && (l.is_empty() || p.starts_with(&format!("{l}/"))))
-            })
-        };
-        if action != "actions/checkout" {
-            if let Some(run) = get(st, "run").map(py_str) {
-                let wd = get_ci(st, "working-directory")
-                    .map(py_str)
-                    .unwrap_or_else(|| default_wd.to_string());
-                // sieve#41: a command that writes and names the path (see runscan)
-                let mut env: Vec<(String, String)> = wf_env.to_vec();
-                for scope in [get(job, "env"), get(st, "env")] {
-                    env.extend(entries(scope).into_iter().map(|(k, v)| (k, py_str(v))));
-                }
-                let explicit = get_ci(st, "shell")
-                    .map(py_str)
-                    .or_else(|| job_shell.clone())
-                    .or_else(|| wf_default_shell.map(str::to_string));
-                let shell = crate::runscan::shell_of(explicit.as_deref(), &runs_on);
-                for (p, same) in paths.iter_mut() {
-                    if !p.is_empty() && crate::runscan::may_write_in(&run, &env, &wd, p, shell) {
-                        *same = false;
-                    }
-                }
-            }
-            if !action.is_empty() {
-                for (k, v) in entries(get(st, "with")) {
-                    let v = py_str(v);
-                    let pathlike = path_key.is_match(&k.replace('_', "-"));
-                    let blind = pathlike && v.lines().any(unplaceable);
-                    for (p, same) in paths.iter_mut() {
-                        if !p.is_empty() && (blind || hits(&v, p, pathlike)) {
-                            *same = false;
-                        }
-                    }
-                }
-            }
-        }
-        out.push(step);
-    }
-    Ok(out)
-}
-
-fn step_if_reads_mutable(cond: &str) -> bool {
-    Regex::new(r"(?i)\b(needs|steps|env|jobs|matrix|strategy|inputs|vars|secrets)\b")
-        .unwrap()
-        .is_match(cond)
-}
-
-/// Security review of sieve#27: the classes read by classifier-gated jobs
-/// that run a whole-repository linter (actionlint, yamllint, zizmor,
-/// pre-commit, ...) in any of `workflows` (path, text). Such a job reads every
-/// file under .github/, so a scoped .github/ edit selects its classes too. A
-/// linter called from a script is not seen; its class must claim .github/.
-pub fn linter_classes(
-    workflows: &[(String, String)],
-    actions: &BTreeMap<String, String>,
-) -> Result<BTreeSet<String>, String> {
-    let lint = Regex::new(
-        r"(?i)\b(actionlint|yamllint|yaml-lint|zizmor|pre-commit|prek|super-linter|megalinter|mega-linter|checkov|prettier|typos|codespell|reuse|markdownlint|markdownlint-cli2|lychee|check-jsonschema|editorconfig-checker|biome|dprint|taplo)\b",
-    )
-    .unwrap();
-    let wf_by_path: BTreeMap<&str, &str> = workflows
-        .iter()
-        .map(|(p, t)| (p.as_str(), t.as_str()))
-        .collect();
-    // A local `uses:` path, normalized (`.` and `..` folded); `None` above the root.
-    fn norm_local(p: &str) -> Option<String> {
-        let mut parts: Vec<&str> = Vec::new();
-        for c in p.split('/') {
-            match c {
-                "" | "." => {}
-                ".." => {
-                    parts.pop()?;
-                }
-                c => parts.push(c),
-            }
-        }
-        Some(parts.join("/"))
-    }
-    // The text of every local action or reusable workflow `seeds` name,
-    // recursively; a local path that resolves to no tracked file, or an
-    // unparseable one, fails. A cycle is followed once (`seen`).
-    fn expand(
-        seeds: Vec<String>,
-        actions: &BTreeMap<String, String>,
-        wfs: &BTreeMap<&str, &str>,
-        seen: &mut BTreeSet<String>,
-    ) -> Result<String, String> {
-        let mut out = String::new();
-        for u in seeds {
-            let Some(raw) = u.strip_prefix("./") else {
-                continue;
-            };
-            let raw = raw.split('@').next().unwrap_or("");
-            let key =
-                norm_local(raw).ok_or_else(|| format!("`uses: ./{raw}` leaves the repository"))?;
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let inner = actions
-                .get(&key)
-                .map(String::as_str)
-                .or_else(|| wfs.get(key.as_str()).copied())
-                .ok_or_else(|| {
-                    format!("`uses: ./{raw}` names no tracked action or workflow, so its linters cannot be found")
-                })?;
-            let y = rivet_yaml::from_str::<Yaml>(inner)
-                .map_err(|e| format!("`uses: ./{raw}` is unparseable ({e})"))?;
-            let mut nested = Vec::new();
-            collect_uses(&y, &mut nested);
-            out.push('\n');
-            out.push_str(inner);
-            out.push_str(&expand(nested, actions, wfs, seen)?);
-        }
-        Ok(out)
-    }
-    let mut out = BTreeSet::new();
-    for (path, text) in workflows {
-        let wf = rivet_yaml::from_str::<Yaml>(text)
-            .map_err(|e| format!("{path} is unparseable ({e}), so its linters cannot be found"))?;
-        let wf_default_wd = get(&wf, "defaults")
-            .and_then(|d| get(d, "run"))
-            .and_then(|r| get_ci(r, "working-directory"))
-            .map(py_str)
-            .unwrap_or_default();
-        let wf_default_shell = get(&wf, "defaults")
-            .and_then(|d| get(d, "run"))
-            .and_then(|r| get_ci(r, "shell"))
-            .map(py_str);
-        let wf_env: Vec<(String, String)> = entries(get(&wf, "env"))
-            .into_iter()
-            .map(|(k, v)| (k, py_str(v)))
-            .collect();
-        let jobs: BTreeMap<String, &Yaml> = entries(get(&wf, "jobs")).into_iter().collect();
-        for (jid, job) in &jobs {
-            let mut own = String::new();
-            flatten(job, &mut own);
-            // sieve#36: local `uses:` resolved through the job's checkout paths
-            let per = checkout_seeds(job, &wf_default_wd, wf_default_shell.as_deref(), &wf_env)
-                .map_err(|e| format!("{path}: job {jid}: {e}"))?;
-            let full = own + &expand(per.concat(), actions, &wf_by_path, &mut BTreeSet::new())?;
-            let per_step: &[Vec<String>] = if has(job, "uses") {
-                &per[1..]
-            } else {
-                &per[..]
-            };
-            if !lint.is_match(&full) {
-                continue;
-            }
-            // A gate inside the linter job (a step `if:` on its linter step,
-            // or `needs` read outside `needs:`/`if:`) cannot be mapped to a
-            // class: run everything.
-            for (st, seeds) in list(get(job, "steps")).into_iter().zip(per_step) {
-                let mut t = String::new();
-                flatten(st, &mut t);
-                let t = t + &expand(seeds.clone(), actions, &wf_by_path, &mut BTreeSet::new())?;
-                if lint.is_match(&t)
-                    && get(st, "if")
-                        .is_some_and(|c| !unconditional_if(c) && step_if_reads_mutable(&py_str(c)))
-                {
-                    return Err(format!(
-                        "{path}: job {jid} gates a whole-repository linter step with an `if:` sieve cannot map to a class"
-                    ));
-                }
-            }
-            // sieve#37: only `${{ }}` and `if:` can read a context
-            if reads_needs(job, &["needs", "if"]) {
-                return Err(format!(
-                    "{path}: job {jid} runs a whole-repository linter and reads `needs` outside its `if:`"
-                ));
-            }
-            // The linter job and every job it needs, transitively: a skipped
-            // need skips it unless its own `if:` is always()/!cancelled().
-            let mut stack = vec![jid.clone()];
-            let mut seen = BTreeSet::new();
-            while let Some(j) = stack.pop() {
-                if !seen.insert(j.clone()) {
-                    continue;
-                }
-                let Some(job) = jobs.get(&j) else { continue };
-                match get(job, "if") {
-                    None => {}
-                    Some(c) if unconditional_if(c) => {}
-                    Some(Yaml::String(c)) => match parse_gate_if(c) {
-                        Ok((_, outs)) => out.extend(outs),
-                        Err(_) => {
-                            return Err(format!(
-                                "{path}: job {j} gates a whole-repository linter with an `if:` that is not the classifier form"
-                            ))
-                        }
-                    },
-                    Some(_) => {
-                        return Err(format!(
-                            "{path}: job {j} gates a whole-repository linter with a non-string `if:`"
-                        ))
-                    }
-                }
-                let keeps_running = get(job, "if").is_some_and(unconditional_if);
-                if keeps_running {
-                    continue; // its needs cannot skip it
-                }
-                stack.extend(needs_of(job));
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// The selection of a leaf-workflow edit, and a note when it came from the
-/// file-wide rule (sieve#27 A) rather than from the changed jobs.
-pub type LeafSelection = (BTreeMap<String, BTreeSet<String>>, Option<String>);
-
-/// sieve#27 A: REQ-030 per-job scoping, with a file-wide fallback. `base` is
-/// `None` for an added file; `others` are the repository's other workflow
-/// files (path, text).
-///
-/// Everything runs, before any scoping, when either version of the file uses a
-/// merge key, has no `on:`, is reusable (`workflow_call`), is triggered by
-/// `workflow_run`, or another workflow's `workflow_run` names it.
-///
-/// When per-job scoping refuses (or the file is added), a file whose two
-/// versions host no job running `sieve classify` and call no reusable
-/// workflow selects nothing: none of its jobs can be gated by a classifier
-/// (`needs:` stays inside a file), so every one of them runs anyway, and a
-/// workflow file reaches another only through `workflow_call`, `workflow_run`
-/// or a classifier. A file that hosts a classifier or calls a reusable
-/// workflow keeps the refusal: everything runs.
-pub fn leaf_scope_file(
-    cfg: &Config,
-    file: &str,
-    base: Option<&str>,
-    head: &str,
-    others: &[(String, String)],
-) -> Result<LeafSelection, String> {
-    let parse = |t: &str, which: &str| -> Result<Yaml, String> {
-        match rivet_yaml::from_str::<Yaml>(t) {
-            Ok(y @ Yaml::Mapping(_)) => Ok(y),
-            Ok(_) => Err(format!("{file} at {which} is not a mapping")),
-            Err(e) => Err(format!("{file} at {which} is unparseable ({e})")),
-        }
-    };
-    let h = parse(head, "head")?;
-    let b = base.map(|t| parse(t, "the merge base")).transpose()?;
-    let versions: Vec<&Yaml> = std::iter::once(&h).chain(b.as_ref()).collect();
-    let mut names: BTreeSet<String> = [file.to_string(), basename(file).to_string()].into();
-    for y in &versions {
-        if has_merge_key(y) {
-            return Err(format!("{file} uses a YAML merge key (`<<:`)"));
-        }
-        let triggers: Vec<String> = match on_of(y) {
-            Some(Yaml::Mapping(m)) => m.iter().map(|(k, _)| py_str(k)).collect(),
-            Some(other) => members(other),
-            None => return Err(format!("{file} has no `on:`")),
-        };
-        if triggers.iter().any(|t| t == "workflow_call") {
-            return Err(format!(
-                "{file} is a reusable workflow (`on: workflow_call`)"
-            ));
-        }
-        if triggers.iter().any(|t| t == "workflow_run") {
-            return Err(format!("{file} is triggered by `workflow_run`"));
-        }
-        if let Some(n) = get_nn(y, "name") {
-            names.insert(py_str(n));
-        }
-    }
-    for (path, text) in others {
-        let Ok(o) = rivet_yaml::from_str::<Yaml>(text) else {
-            return Err(format!(
-                "{path} is unparseable, so a `workflow_run` naming {file} cannot be ruled out"
-            ));
-        };
-        if let Some(wr) = on_of(&o).and_then(|on| get(on, "workflow_run")) {
-            let listed = get_nn(wr, "workflows").map(members).unwrap_or_default();
-            if listed.is_empty() || listed.iter().any(|w| names.contains(w)) {
-                return Err(format!("{path} runs on `workflow_run` of {file}"));
-            }
-        }
-    }
-    let refusal = match base {
-        Some(bt) => match leaf_scope(cfg, file, bt, head) {
-            Ok(sel) => return Ok((sel, None)),
-            Err(why) => why,
-        },
-        None => format!("{file} is added"),
-    };
-    for y in &versions {
-        if !classifier_jobs(y).is_empty() {
-            return Err(format!("{refusal} (and the file hosts a classifier job)"));
-        }
-        if let Some((j, _)) = entries(get(y, "jobs"))
-            .into_iter()
-            .find(|(_, job)| has(job, "uses"))
-        {
-            return Err(format!("{refusal} (and job {j} calls a reusable workflow)"));
-        }
-        // Security review: a classifier sieve does not recognise (a wrapper
-        // script, an action) still gates jobs. Its outputs reach a job only
-        // through `needs`, read in `if:`, `env:`, `with:`, `strategy:` or a
-        // step. So the file-wide rule does not apply when any job has an
-        // `if:` beyond always()/!cancelled(), any step `if:` reads a context
-        // other than github or runner, or any job reads `needs` anywhere
-        // (its `needs:` list aside).
-        for (j, job) in entries(get(y, "jobs")) {
-            if get(job, "if").is_some_and(|c| !unconditional_if(c)) {
-                return Err(format!(
-                    "{refusal} (and job {j} has an `if:`, which may gate it)"
-                ));
-            }
-            if list(get(job, "steps"))
-                .into_iter()
-                .any(|st| get(st, "if").is_some_and(|c| step_if_reads_mutable(&py_str(c))))
-            {
-                return Err(format!(
-                    "{refusal} (and job {j} has a step `if:` reading a context other than github or runner)"
-                ));
-            }
-            // sieve#37: only `${{ }}` and `if:` can read a context
-            if reads_needs(job, &["needs"]) {
-                return Err(format!("{refusal} (and job {j} reads `needs`)"));
-            }
-            // A job that needs another can receive a gate out of band (an
-            // artifact or cache the other job wrote), which no text rule sees.
-            if !needs_of(job).is_empty() {
-                return Err(format!(
-                    "{refusal} (and job {j} needs another job, which can pass it a gate as an artifact)"
-                ));
-            }
-        }
-    }
-    Ok((
-        BTreeMap::new(),
-        Some(format!(
-            "{refusal}; file-wide: the file hosts no classifier and calls no reusable workflow, so its jobs run anyway and no class is selected"
-        )),
-    ))
-}
-
-fn basename(p: &str) -> &str {
-    p.rsplit('/').next().unwrap_or(p)
-}
-
-/// REQ-030: the classes a modification of the leaf workflow `file` selects,
-/// as class -> the jobs that select it, given its text at the merge base and
-/// at head. `Err` says why the change still selects everything.
-///
-/// Scoped only when the edit cannot change what is skipped: everything
-/// outside `jobs:` is unchanged (triggers, env, permissions, concurrency,
-/// defaults), the workflow is not reusable, no job is removed, every
-/// job that runs `sieve classify` is unchanged, and no changed job changes a
-/// gating key or a step's `if:`/`continue-on-error:`. The changed and added jobs, every
-/// job that needs one (transitively), and every job those need must each be
-/// ungated, `always()`/`!cancelled()`, or carry the exact classifier `if:`
-/// wired to a classifier job in this file; the outputs they read are the
-/// selected classes. A job among the changed ones or their dependents whose
-/// steps are gated on job or step outputs selects everything.
-pub fn leaf_scope(
-    cfg: &Config,
-    file: &str,
-    base: &str,
-    head: &str,
-) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    let parse = |t: &str, which: &str| -> Result<Yaml, String> {
-        match rivet_yaml::from_str::<Yaml>(t) {
-            Ok(y @ Yaml::Mapping(_)) => Ok(y),
-            Ok(_) => Err(format!("{file} at {which} is not a mapping")),
-            Err(e) => Err(format!("{file} at {which} is unparseable ({e})")),
-        }
-    };
-    let (b, h) = (parse(base, "the merge base")?, parse(head, "head")?);
-    let outside = |y: &Yaml| -> Vec<(Yaml, Yaml)> {
-        match y {
-            Yaml::Mapping(m) => m
-                .iter()
-                .filter(|(k, _)| !key_is(k, "jobs"))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            _ => vec![],
-        }
-    };
-    if outside(&b) != outside(&h) {
-        return Err(format!(
-            "{file} changed outside `jobs:` (triggers, env, permissions, concurrency or defaults)"
-        ));
-    }
-    if has_merge_key(&b) || has_merge_key(&h) {
-        return Err(format!("{file} uses a YAML merge key (`<<:`)"));
-    }
-    let triggers: Vec<String> = match on_of(&h) {
-        Some(Yaml::Mapping(m)) => m.iter().map(|(k, _)| py_str(k)).collect(),
-        Some(other) => members(other),
-        None => return Err(format!("{file} has no `on:`")),
-    };
-    if triggers.iter().any(|t| t == "workflow_call") {
-        return Err(format!(
-            "{file} is a reusable workflow (`on: workflow_call`)"
-        ));
-    }
-    let (Some(Yaml::Mapping(_)), Some(Yaml::Mapping(_))) = (get(&b, "jobs"), get(&h, "jobs"))
-    else {
-        return Err(format!("{file} has no `jobs:` mapping"));
-    };
-    let bmap: BTreeMap<String, &Yaml> = entries(get(&b, "jobs")).into_iter().collect();
-    let hmap: BTreeMap<String, &Yaml> = entries(get(&h, "jobs")).into_iter().collect();
-    let removed: Vec<&String> = bmap.keys().filter(|k| !hmap.contains_key(*k)).collect();
-    if !removed.is_empty() {
-        return Err(format!("{file} removes jobs {removed:?}"));
-    }
-    let cls = classifier_jobs(&h);
-    let bcls = classifier_jobs(&b);
-    if cls.keys().ne(bcls.keys()) {
-        return Err(format!("{file} changed which jobs run `sieve classify`"));
-    }
-    // GitHub matches `needs:` case-insensitively; the closures below match
-    // exactly, so an entry that is not exactly a job id selects everything.
-    for m in [&bmap, &hmap] {
-        for (jid, job) in m {
-            if let Some(n) = needs_of(job).into_iter().find(|n| !m.contains_key(n)) {
-                return Err(format!(
-                    "{file}: job {jid} needs `{n}`, which is not exactly a job id"
-                ));
-            }
-        }
-    }
-    let mut changed: BTreeSet<String> = BTreeSet::new();
-    for (jid, hjob) in &hmap {
-        // An added job is a changed job with nothing to compare: no job in
-        // the base can need it, and its own gate decides its classes below.
-        let Some(&bjob) = bmap.get(jid) else {
-            changed.insert(jid.clone());
-            continue;
-        };
-        if bjob == *hjob {
-            continue;
-        }
-        if cls.contains_key(jid) {
-            return Err(format!(
-                "{file}: job {jid} runs `sieve classify` and changed (classifier wiring)"
-            ));
-        }
-        for k in GATING_KEYS {
-            if get(bjob, k) != get(hjob, k) {
-                return Err(format!("{file}: job {jid} changed its `{k}:`"));
-            }
-        }
-        if step_gates(bjob) != step_gates(hjob) {
-            return Err(format!(
-                "{file}: job {jid} changed a step's `if:` or `continue-on-error:`"
-            ));
-        }
-        changed.insert(jid.clone());
-    }
-    if changed.is_empty() {
-        return Err(format!(
-            "{file}: no job changed as parsed (a comment or layout edit is not scoped)"
-        ));
-    }
-    // A job that needs a changed job reads its result or outputs.
-    let mut affected = changed.clone();
-    loop {
-        let grown: Vec<String> = hmap
-            .iter()
-            .filter(|(j, job)| {
-                !affected.contains(*j) && needs_of(job).iter().any(|n| affected.contains(n))
-            })
-            .map(|(j, _)| j.clone())
-            .collect();
-        if grown.is_empty() {
-            break;
-        }
-        affected.extend(grown);
-    }
-    for j in &affected {
-        if cls.contains_key(j) {
-            return Err(format!("{file}: classifier job {j} needs a changed job"));
-        }
-        // A matrix computed from an expression (fromJSON(needs.x.outputs.m))
-        // can come out empty, and an empty matrix reports the job skipped.
-        let mut strategy = String::new();
-        if let Some(s) = get(hmap[j], "strategy") {
-            flatten(s, &mut strategy);
-        }
-        if strategy.contains("${{") {
-            return Err(format!(
-                "{file}: job {j} has a strategy computed from an expression"
-            ));
-        }
-        for st in list(get(hmap[j], "steps")) {
-            if step_if_reads_mutable(&get(st, "if").map(py_str).unwrap_or_default()) {
-                return Err(format!(
-                    "{file}: job {j} has a step gated on a context other than github or runner"
-                ));
-            }
-        }
-        // Security review of sieve#27: a job that reads `needs` outside its
-        // `if:` and `needs:` (env, with, a run script) can skip its own work
-        // on a classifier output, e.g. `[ "$A" = false ] && exit 0`.
-        // sieve#37: only `${{ }}` and `if:` can read a context
-        if reads_needs(hmap[j], &["needs", "if"]) {
-            return Err(format!(
-                "{file}: job {j} reads `needs` outside its `if:`, so its work may depend on a classifier output"
-            ));
-        }
-    }
-    // A skipped need skips the job that needs it.
-    let mut closure = affected.clone();
-    let mut stack: Vec<String> = affected.iter().cloned().collect();
-    while let Some(j) = stack.pop() {
-        for n in needs_of(hmap[&j]) {
-            if !hmap.contains_key(&n) {
-                return Err(format!("{file}: job {j} needs `{n}`, which is not a job"));
-            }
-            if closure.insert(n.clone()) {
-                stack.push(n);
-            }
-        }
-    }
-    let names: BTreeSet<&str> = cfg.classes.iter().map(|c| c.name.as_str()).collect();
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for j in &closure {
-        let job = hmap[j];
-        if cls.contains_key(j) {
-            continue; // unchanged, ungated (classifier_wiring rejects an if:)
-        }
-        let Some(cond) = get_nn(job, "if") else {
-            continue; // runs whenever the workflow runs
-        };
-        if unconditional_if(cond) {
-            continue;
-        }
-        let Yaml::String(cond) = cond else {
-            return Err(format!("{file}: job {j} has a non-string `if:`"));
-        };
-        let (c, outs) = parse_gate_if(cond).map_err(|why| format!("{file}: job {j}: {why}"))?;
-        let Some((_, wired)) = cls.get(&c) else {
-            return Err(format!(
-                "{file}: job {j} reads needs.{c}, which does not run `sieve classify`"
-            ));
-        };
-        if !needs_of(job).contains(&c) {
-            return Err(format!(
-                "{file}: job {j} reads needs.{c} but does not need it"
-            ));
-        }
-        let probs = classifier_wiring(&h, &c, &cfg.path, cfg.merge_group_classify);
-        if !probs.is_empty() {
-            return Err(format!("{file}: {}", probs.join("; ")));
-        }
-        for o in outs {
-            if !wired.contains(&o) {
-                return Err(format!(
-                    "{file}: job {j} reads output {o:?}, which job {c} does not wire to the classifier step"
-                ));
-            }
-            if !names.contains(o.as_str()) {
-                return Err(format!(
-                    "{file}: job {j} reads output {o:?}, which is not a class"
-                ));
-            }
-            out.entry(o).or_default().insert(j.clone());
-        }
-    }
-    Ok(out)
-}
-
 // ------------------------------------------------------------------- report
 
 #[derive(Default)]
@@ -2232,7 +2245,7 @@ pub fn cmd_check_workflows(
     // One context per line; a line whose first non-blank character is `#` is
     // a comment (a "mirrors protection" header), never a context. A file with
     // no context left is refused: an empty list would pass vacuously.
-    let contexts: Vec<String> = match std::fs::read_to_string(&reqfile) {
+    let contexts: Vec<String> = match crate::repo::read_unlinked(&root, &reqfile) {
         Ok(t) => {
             let c: Vec<String> = t
                 .lines()
@@ -2243,7 +2256,8 @@ pub fn cmd_check_workflows(
             if c.is_empty() {
                 r.refuse(
                     &reqfile.to_string_lossy(),
-                    "required contexts: no context listed (blank and # lines only)".to_string(),
+                    "required contexts: no context listed (blank and comment lines only)"
+                        .to_string(),
                 );
             }
             c
@@ -2256,13 +2270,19 @@ pub fn cmd_check_workflows(
             vec![]
         }
     };
+    if contexts.len() > 1000 {
+        r.refuse(
+            &reqfile.to_string_lossy(),
+            "more than 1000 required contexts".to_string(),
+        );
+    }
     let mut files: Vec<(String, PathBuf)> = vec![];
     match std::fs::read_dir(&wfdir) {
         Ok(rd) => {
             let name_re = Regex::new(r"^.*\.y.*ml$").unwrap();
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if name_re.is_match(&n) && e.path().is_file() {
+                if name_re.is_match(&n) && !e.path().is_dir() {
                     files.push((n, e.path()));
                 }
             }
@@ -2279,9 +2299,16 @@ pub fn cmd_check_workflows(
 
     let mut wfs: Vec<Wf> = vec![];
     for (name, path) in &files {
-        let parsed = std::fs::read_to_string(path)
+        let parsed = crate::repo::read_unlinked(&root, path)
             .map_err(|e| e.to_string())
-            .and_then(|t| rivet_yaml::from_str::<Yaml>(&t).map_err(|e| e.to_string()));
+            .and_then(|t| match crate::yaml::value(&t) {
+                Ok(_) if t.len() > 1024 * 1024 => Err("more than 1 MiB".to_string()),
+                v => v,
+            })
+            .and_then(|d| match too_large(&d) {
+                Some(why) => Err(why),
+                None => Ok(d),
+            });
         r.n += 1;
         match parsed {
             Err(e) => {
@@ -2325,7 +2352,22 @@ pub fn cmd_check_workflows(
     let lookup = |ctx: &str| -> Vec<&Hit> {
         idx.get(ctx)
             .or_else(|| idx.get(matrix_suffix.replace(ctx, "").as_ref()))
-            .map(|v| v.iter().collect())
+            .map(|v| {
+                // under its base name only a job whose rows cannot be listed
+                // may produce the context
+                v.iter()
+                    .filter(|h| {
+                        let jobs = entries(get(&wfs[h.wf].doc, "jobs"));
+                        let job = jobs.iter().find(|(j, _)| *j == h.jid).map(|(_, j)| *j);
+                        job.is_some_and(|j| {
+                            job_name(j, &h.jid) == ctx
+                                || matrix_names(j, &h.jid).iter().any(|n| n == ctx)
+                                || (get(j, "strategy").and_then(|s| get(s, "matrix")).is_some()
+                                    && matrix_rows(j).is_none())
+                        })
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     };
 
@@ -2358,7 +2400,13 @@ pub fn cmd_check_workflows(
             let wf = &wfs[h.wf];
             let mut problem = wf.state.clone().map(|(c, d)| ("a", c, d));
             if problem.is_none() {
-                let s = job_skip_state(cfg, wf, &h.jid, required_jids.get(&h.wf).unwrap_or(&none));
+                let s = job_skip_state(
+                    &root,
+                    cfg,
+                    wf,
+                    &h.jid,
+                    required_jids.get(&h.wf).unwrap_or(&none),
+                );
                 for (c, o) in s.used {
                     classifier_outputs.insert(o);
                     classifier_where.insert(format!("{}:{c}", wf.file));
@@ -2394,7 +2442,7 @@ pub fn cmd_check_workflows(
                 }
                 found = true;
                 let ctx = format!("never-skip {name}");
-                match never_skip_problem(&wf.state, jobs, &jid, job) {
+                match never_skip_problem(&root, &wf.doc, &wf.state, jobs, &jid, job) {
                     Some((code, detail)) => r.fail(
                         if code.starts_with("never-skip-trigger") {
                             "a"
@@ -2428,7 +2476,10 @@ pub fn cmd_check_workflows(
     // (d) REQ-026: a gated job that builds a Cargo package by name or manifest
     // must have a class that claims that package's manifest; otherwise a
     // change to that package skips a job that builds it.
-    let builds = cargo_builds(&wfs, cfg);
+    let builds = cargo_builds(&wfs, cfg, &root);
+    for n in never_run(&wfs, cfg) {
+        r.text.push(n);
+    }
     if !builds.is_empty() {
         cross_class_check(&mut r, &builds, &root, cfg);
     }
@@ -2472,6 +2523,8 @@ pub fn cmd_check_workflows(
     finish(r, format, &contexts, &wfdir)
 }
 
+const UNGUARDED: &str = "\n    UNGUARDED: that this file still matches the real branch protection was NOT\n    checked (reading protection needs admin rights the default GITHUB_TOKEN lacks).\n    The [workflows.job_outputs] map is HAND-MAINTAINED: this check proves a job reads\n    only its own outputs, not that the map is right (the false-skip controls test that).\n";
+
 fn finish(r: Report, format: &str, contexts: &[String], wfdir: &Path) -> ExitCode {
     if format == "json" {
         let out = json!({
@@ -2483,11 +2536,12 @@ fn finish(r: Report, format: &str, contexts: &[String], wfdir: &Path) -> ExitCod
         });
         println!("{}", crate::log::json(&out));
     } else {
-        println!(
-            "  {} required context(s) against {}\n",
+        crate::log::out!(
+            "  {} required context(s) against {}",
             contexts.len(),
-            crate::log::text(&wfdir.display().to_string())
+            wfdir.display()
         );
+        println!();
         for l in &r.text {
             crate::log::out!("{l}");
         }
@@ -2498,9 +2552,7 @@ fn finish(r: Report, format: &str, contexts: &[String], wfdir: &Path) -> ExitCod
                 f["message"].as_str().unwrap_or("")
             );
         }
-        println!(
-            "\n    UNGUARDED: that this file still matches the real branch protection was NOT\n    checked (reading protection needs admin rights the default GITHUB_TOKEN lacks).\n    The [workflows.job_outputs] map is HAND-MAINTAINED: this check proves a job reads\n    only its own outputs, not that the map is right (the false-skip controls test that).\n"
-        );
+        println!("{UNGUARDED}");
         if !r.failures.is_empty() {
             crate::log::out!(
                 "  FAIL: {} problem(s): a required context may not be produced, or may be skipped by something other than the change classifier",
@@ -2509,9 +2561,12 @@ fn finish(r: Report, format: &str, contexts: &[String], wfdir: &Path) -> ExitCod
         } else if !r.refused.is_empty() {
             crate::log::out!("  REFUSED: {} input(s) missing", r.refused.len());
         } else {
-            println!(
-                "  PASS: {} required context(s) map to jobs that report on every PR and in the merge queue,\n        and can be skipped only through the classifier wiring this check verifies",
+            crate::log::out!(
+                "  PASS: {} required context(s) map to jobs that report on every PR and in the merge queue,",
                 contexts.len()
+            );
+            crate::log::out!(
+                "        and can be skipped only through the classifier wiring this check verifies"
             );
         }
     }

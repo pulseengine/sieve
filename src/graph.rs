@@ -6,7 +6,7 @@
 
 use crate::config::{Class, Config};
 use crate::lex::{lex, unescape};
-use crate::repo::{basename, dirname, norm, Repo};
+use crate::repo::{basename, dirname, norm, Names, Repo};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -36,15 +36,19 @@ pub struct ClassGraph {
     /// claim -> source. A claim ending in `/` covers a directory.
     pub claims: BTreeMap<String, Source>,
     pub unresolved: Vec<Unresolved>,
+    /// Format strings already looked up, with the package folder.
+    formats: BTreeSet<(String, String)>,
 }
 
 /// An input the derivation knows it cannot see: the class always runs.
 #[derive(Debug, Clone)]
 pub struct Unresolved {
     /// A stable code (REQ-021): include-unresolved, include-dir-unresolved,
-    /// incbin-unresolved, symlink-outside, generate-unbalanced,
+    /// include-alias, path-attr-unresolved, cargo-replacement, bazel-glob,
+    /// incbin-unresolved, symlink-outside, source-unreadable, generate-unbalanced,
     /// generate-path-not-literal, bazel-label-leaves-repo, bazel-dep-no-build,
-    /// bazel-snapshot-stale.
+    /// bazel-snapshot-stale, cargo-config-include, build-rs-whole-repository,
+    /// source-too-complex, names-too-long.
     pub code: &'static str,
     pub input: String,
 }
@@ -70,13 +74,25 @@ impl ClassGraph {
         self.claims.entry(claim).or_insert(src);
     }
     pub fn claims_path(&self, p: &str) -> bool {
-        claimed(p, self.claims.keys())
+        self.claim_of(p).is_some()
     }
     /// The claim that covers `p` and the edge it came from, if any.
     pub fn claim_of(&self, p: &str) -> Option<(&String, &Source)> {
-        self.claims
-            .iter()
-            .find(|(c, _)| claimed(p, std::iter::once(*c)))
+        // a claim without `/` can name a folder that is gone or spelled
+        // differently here: it covers what lies below it too
+        let above = p
+            .match_indices('/')
+            .flat_map(|(i, _)| [p[..=i].to_string(), p[..i].to_string()]);
+        // a changed link or submodule changes every file read through it
+        let inside = format!("{p}/");
+        let below = || {
+            let next = self.claims.range(inside.clone()..).next();
+            next.filter(|(c, _)| c.starts_with(&inside))
+        };
+        above
+            .chain([p.to_string()])
+            .find_map(|c| self.claims.get_key_value(&c))
+            .or_else(below)
     }
 }
 
@@ -103,13 +119,49 @@ fn fault(kind: &str) -> bool {
 
 pub fn derive(repo: &Repo, cfg: &Config) -> Result<Graph, GraphError> {
     if fault("panic") {
-        panic!("SIEVE_FAULT=panic");
+        panic!(
+            "SIEVE_FAULT={}",
+            std::env::var("SIEVE_FAULT").unwrap_or_default()
+        );
     }
+    // who needs the index itself refuses without it; a walk lists more
+    let tracked = repo.tracked().unwrap_or_else(|_| repo.walk(""));
+    let repo = &Repo {
+        root: repo.root.clone(),
+        git: repo.git,
+        commit: repo.commit.clone(),
+        names: Some(Names::new(&tracked).with_unfetched(&repo.root, &tracked)),
+    };
     let mut g = Graph::new();
     for class in &cfg.classes {
-        g.insert(class.name.clone(), derive_class(repo, cfg, class)?);
+        let one = derive_class(repo, cfg, class);
+        if repo.names.as_ref().is_some_and(Names::late) {
+            let why = "the walk took too long, so its result is not used";
+            return Err(GraphError::new("too-slow", why.to_string()));
+        }
+        if let Some(d) = repo.names.as_ref().and_then(|n| n.unlisted.take()) {
+            let why = format!("{d}: this folder cannot be listed");
+            return Err(GraphError::new("folder-unreadable", why));
+        }
+        g.insert(class.name.clone(), one?);
     }
     Ok(g)
+}
+
+/// The other spellings of what the class claims: on macOS and Windows
+/// `Docs/x` opens `docs/x`.
+fn follow_case(names: &Names, cg: &mut ClassGraph) {
+    let more: Vec<String> = cg
+        .claims
+        .iter()
+        .filter(|(_, src)| **src != "hand")
+        .flat_map(|(c, _)| names.spellings(c).filter(move |x| *x != c))
+        .filter(|x| !cg.claims.contains_key(*x))
+        .cloned()
+        .collect();
+    for c in more {
+        cg.add(c, "other-case");
+    }
 }
 
 fn derive_class(repo: &Repo, cfg: &Config, class: &Class) -> Result<ClassGraph, GraphError> {
@@ -117,6 +169,9 @@ fn derive_class(repo: &Repo, cfg: &Config, class: &Class) -> Result<ClassGraph, 
     let mut w = CargoWalk {
         repo,
         seen: BTreeSet::new(),
+        todo: Vec::new(),
+        docs: BTreeMap::new(),
+        configs: BTreeSet::new(),
     };
     let mut manifests: Vec<String> = class.cargo.clone();
     for pat in &class.cargo_glob {
@@ -129,15 +184,26 @@ fn derive_class(repo: &Repo, cfg: &Config, class: &Class) -> Result<ClassGraph, 
         }
         manifests.extend(found);
     }
-    for m in &manifests {
-        w.walk(m, true, &mut cg)?;
+    w.todo
+        .extend(manifests.into_iter().rev().map(|m| (m, true)));
+    // a list, not recursion: a long chain must not use up the stack
+    while let Some((m, as_root)) = w.todo.pop() {
+        w.walk(&m, as_root, &mut cg)?;
     }
     for z in &class.zephyr {
         walk_zephyr(repo, cfg, z, &mut cg)?;
     }
     let mut bazel_seen = BTreeSet::new();
-    for b in &class.bazel_build {
-        bazel_walk(repo, b, &mut bazel_seen, &mut cg)?;
+    let mut builds: Vec<String> = class.bazel_build.clone();
+    while let Some(b) = builds.pop() {
+        if bazel_seen.insert(b.clone()) {
+            match bazel_walk(repo, &b, &mut cg) {
+                Ok(next) => builds.extend(next),
+                Err(e) if class.bazel_build.contains(&b) => return Err(e),
+                // reached through another package: only this class is unsure
+                Err(e) => cg.unresolve(e.code, e.message),
+            }
+        }
     }
     if let Some(s) = &class.bazel_snapshot {
         bazel_snapshot(repo, s, &mut cg)?;
@@ -145,15 +211,81 @@ fn derive_class(repo: &Repo, cfg: &Config, class: &Class) -> Result<ClassGraph, 
     for h in &class.hand {
         cg.add(h.clone(), "hand");
     }
-    follow_symlinks(repo, &mut cg);
-    Ok(cg)
+    let mut read = BTreeSet::new();
+    loop {
+        let before = cg.claims.len();
+        follow_c_includes(repo, &mut read, &mut cg);
+        follow_symlinks(repo, &mut cg);
+        if let Some(n) = &repo.names {
+            follow_case(n, &mut cg);
+            if n.too_many && cg.unresolved.is_empty() {
+                let all = "the names of the tracked files together";
+                cg.unresolve("names-too-long", all.to_string());
+            }
+        }
+        if cg.claims.len() == before {
+            not_fetched(repo, &mut cg);
+            not_plain(repo, &mut cg);
+            return Ok(cg);
+        }
+    }
+}
+
+/// A commit with a link, a submodule or an entry of unknown kind: sieve does not
+/// look behind it, and a tool can look for it without its name standing
+/// anywhere (`.cargo`, a member pattern). So every class with a graph runs, and
+/// one with `hand` entries alone when an entry touches it.
+fn not_plain(repo: &Repo, cg: &mut ClassGraph) {
+    let Some(c) = &repo.commit else { return };
+    if let Some(p) = &c.filter {
+        if cg.claims.values().any(|s| *s != "hand") {
+            let why = format!("{p}: sets a filter, so a file can differ from its commit");
+            cg.unresolve("git-filter", why);
+        }
+    }
+    let graph = cg.claims.values().any(|s| *s != "hand");
+    let touched = |p: &&String| graph || cg.claims_path(p);
+    if let Some(p) = c.odd.iter().find(touched) {
+        let why = format!("{p}: a link, a submodule or an unknown kind of file");
+        cg.unresolve("not-a-plain-file", why);
+    }
+}
+
+/// A claim on a submodule that is not fetched: its files, and what they read,
+/// are not known.
+fn not_fetched(repo: &Repo, cg: &mut ClassGraph) {
+    let Some(n) = &repo.names else { return };
+    let mut found = BTreeSet::new();
+    for sub in &n.unfetched {
+        let inside = format!("{sub}/");
+        let reads = |(c, src): (&String, &Source)| {
+            *src != "hand" && (c == sub || c.starts_with(&inside) || covers(c, sub))
+        };
+        if cg.claims.iter().any(reads) {
+            found.insert(sub.clone());
+        }
+    }
+    for sub in found {
+        let why = format!("{sub}: this submodule is not fetched");
+        cg.unresolve("submodule-not-fetched", why);
+    }
+}
+
+fn covers(claim: &str, p: &str) -> bool {
+    claim.ends_with('/') && p.starts_with(claim)
 }
 
 // ── Cargo ──────────────────────────────────────────────────────────────────
 
 struct CargoWalk<'a> {
+    /// The cargo config files read so far.
+    configs: BTreeSet<String>,
     repo: &'a Repo,
     seen: BTreeSet<(String, bool)>,
+    /// manifests still to walk, and whether each is a root of the class
+    todo: Vec<(String, bool)>,
+    /// manifests of workspace roots, each parsed once
+    docs: BTreeMap<String, std::rc::Rc<Value>>,
 }
 
 fn load_toml(repo: &Repo, rel: &str) -> Result<Value, GraphError> {
@@ -209,16 +341,40 @@ fn dep_tables(doc: &Value) -> Vec<(bool, &String, &Value)> {
             out.push((false, n, spec));
         }
     }
-    if let Some(patch) = doc.get("patch").and_then(Value::as_table) {
-        for t in patch.values() {
-            if let Some(t) = t.as_table() {
-                for (n, spec) in t {
-                    out.push((false, n, spec));
-                }
-            }
-        }
-    }
     out
+}
+
+/// The package table, also under the old name cargo still accepts.
+fn package(doc: &Value) -> Option<&Value> {
+    doc.get("package").or_else(|| doc.get("project"))
+}
+
+/// The files a cargo config includes, each relative to it: a path, a table with
+/// `path`, or a list of these. `None` for one that names no path.
+pub fn config_includes(doc: &Value) -> Vec<Option<&str>> {
+    let one = |v: &'_ Value| -> bool { v.is_str() || v.is_table() };
+    match doc.get("include") {
+        None => vec![],
+        Some(Value::Array(a)) => a.iter().map(included).collect(),
+        Some(v) if one(v) => vec![included(v)],
+        Some(_) => vec![None],
+    }
+}
+
+fn included(v: &Value) -> Option<&str> {
+    v.as_str().or_else(|| v.get("path").and_then(Value::as_str))
+}
+
+/// The `path` of every entry of `[patch]` and `[replace]`: what Cargo builds
+/// in place of a registry or git crate, for the whole workspace.
+fn replacements(doc: &Value) -> Vec<&Value> {
+    let tables = |k: &str| doc.get(k).and_then(Value::as_table).into_iter();
+    let patch = tables("patch").flat_map(|t| t.values().filter_map(Value::as_table));
+    patch
+        .chain(tables("replace"))
+        .flat_map(|t| t.values())
+        .filter_map(|spec| spec.get("path"))
+        .collect()
 }
 
 /// The `path` of a dependency spec. A path that is not a string is an error:
@@ -252,7 +408,7 @@ impl CargoWalk<'_> {
         let doc = load_toml(repo, manifest)?;
         let mdir = dirname(manifest).to_string();
         cg.add(manifest.to_string(), "cargo");
-        let pkg = doc.get("package");
+        let pkg = package(&doc);
 
         // The enclosing workspace root's manifest shapes this build too.
         let ws_root = enclosing_workspace(repo, &mdir, &doc);
@@ -273,6 +429,32 @@ impl CargoWalk<'_> {
                 .or_else(|| pkg.is_some().then(|| manifest.to_string()));
             if let Some(w) = cw.as_ref().filter(|w| *w != manifest) {
                 cg.add(w.clone(), "cargo");
+            }
+            // Only the workspace root's [patch] and [replace] count.
+            if let Some(w) = &cw {
+                let wdoc = if w == manifest {
+                    doc.clone()
+                } else {
+                    load_toml(repo, w)?
+                };
+                for p in replacements(&wdoc) {
+                    self.replacement(w, dirname(w), p, cg);
+                }
+            }
+            // .cargo/config.toml of the package's directory and those above it
+            let mut d = mdir.as_str();
+            loop {
+                for name in ["config.toml", "config"] {
+                    let f = format!("{d}/.cargo/{name}");
+                    let f = f.trim_start_matches('/');
+                    if repo.is_file(f) {
+                        self.config(f, cg)?;
+                    }
+                }
+                if d.is_empty() {
+                    break;
+                }
+                d = dirname(d);
             }
             if let Some(cw) = cw.filter(|w| w != "Cargo.toml") {
                 let lock = format!("{}/Cargo.lock", dirname(&cw));
@@ -327,13 +509,11 @@ impl CargoWalk<'_> {
                         if off || !repo.is_dir(d) {
                             continue;
                         }
-                        let mut ents: Vec<_> = std::fs::read_dir(repo.path(d))
-                            .map(|rd| {
-                                rd.flatten()
-                                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                        let mut ents: Vec<_> = repo
+                            .list(d)
+                            .iter()
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect();
                         ents.sort();
                         for e in ents {
                             let p = format!("{d}/{e}");
@@ -352,16 +532,17 @@ impl CargoWalk<'_> {
                 }
             }
             let build = match pkg.and_then(|p| p.get("build")) {
-                None => Some("build.rs".to_string()),
-                Some(Value::String(s)) => Some(s.clone()),
-                Some(Value::Boolean(true)) => Some("build.rs".into()),
-                _ => None,
+                None | Some(Value::Boolean(true)) => vec!["build.rs"],
+                Some(Value::String(s)) => vec![s.as_str()],
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+                _ => vec![],
             };
-            if let Some(b) = &build {
+            for b in build {
                 if let Some(rel) = norm(&mdir, b) {
                     if repo.is_file(&rel) {
                         cg.add(rel.clone(), "cargo");
                         scan_build_rs(repo, &rel, &mdir, cg);
+                        target_roots.insert(rel.clone());
                         rs_roots.push(rel);
                     }
                 }
@@ -400,15 +581,20 @@ impl CargoWalk<'_> {
 
         // #[path], include!, generate!, string literals; the module tree.
         let mut seen = BTreeSet::new();
-        let mut todo = rs_roots;
-        while let Some(f) = todo.pop() {
-            if !seen.insert(f.clone()) {
+        let mut todo: Vec<(String, bool)> = rs_roots
+            .into_iter()
+            .map(|f| {
+                let is_root = target_roots.contains(&f) || basename(&f) == "build.rs";
+                (f, is_root)
+            })
+            .collect();
+        while let Some((f, is_root)) = todo.pop() {
+            if !seen.insert((f.clone(), is_root)) {
                 continue;
             }
-            let is_root = target_roots.contains(&f) || basename(&f) == "build.rs";
-            for sub in scan_rs(repo, &f, &mdir, is_root, cg) {
+            for (sub, own_dir) in scan_rs(repo, &f, &mdir, is_root, cg) {
                 cg.add(sub.clone(), "cargo");
-                todo.push(sub);
+                todo.push((sub, own_dir));
             }
         }
 
@@ -418,18 +604,25 @@ impl CargoWalk<'_> {
                 continue;
             }
             if let Some(p) = dep_path(manifest, name, spec)? {
-                self.walk_dep(manifest, &mdir, p, cg)?;
+                self.walk_dep(manifest, &mdir, p)?;
             } else if spec.get("workspace").and_then(Value::as_bool) == Some(true) {
                 if let Some(wr) = &ws_root {
                     if wr != manifest {
-                        let wdoc = load_toml(repo, wr)?;
+                        let wdoc = match self.docs.get(wr) {
+                            Some(d) => d.clone(),
+                            None => {
+                                let d = std::rc::Rc::new(load_toml(repo, wr)?);
+                                self.docs.insert(wr.clone(), d.clone());
+                                d
+                            }
+                        };
                         let wspec = wdoc
                             .get("workspace")
                             .and_then(|w| w.get("dependencies"))
                             .and_then(|d| d.get(name.as_str()));
                         if let Some(ws) = wspec {
                             if let Some(p) = dep_path(wr, name, ws)? {
-                                self.walk_dep(wr, dirname(wr), p, cg)?;
+                                self.walk_dep(wr, dirname(wr), p)?;
                             }
                         }
                     }
@@ -450,7 +643,7 @@ impl CargoWalk<'_> {
                 for d in repo.glob(&full) {
                     let m = format!("{d}/Cargo.toml");
                     if repo.is_file(&m) {
-                        self.walk(&m, as_root, cg)?;
+                        self.todo.push((m, as_root));
                     }
                 }
             }
@@ -458,26 +651,73 @@ impl CargoWalk<'_> {
         Ok(())
     }
 
-    fn walk_dep(
-        &mut self,
-        manifest: &str,
-        mdir: &str,
-        p: &str,
-        cg: &mut ClassGraph,
-    ) -> Result<(), GraphError> {
-        let dep_dir = norm(mdir, p).ok_or_else(|| {
+    /// A cargo config file and the files it includes.
+    fn config(&mut self, file: &str, cg: &mut ClassGraph) -> Result<(), GraphError> {
+        let mut todo = vec![file.to_string()];
+        while let Some(f) = todo.pop() {
+            // what it names does not depend on the package that asks
+            if !self.configs.insert(f.clone()) {
+                continue;
+            }
+            cg.add(f.clone(), "cargo");
+            let c = load_toml(self.repo, &f)?;
+            // a path in a config file starts at the folder above the file's own
+            let dir = dirname(dirname(&f)).to_string();
+            let paths = c.get("paths").and_then(Value::as_array);
+            for p in replacements(&c)
+                .into_iter()
+                .chain(paths.into_iter().flatten())
+            {
+                self.replacement(&f, &dir, p, cg);
+            }
+            for i in config_includes(&c) {
+                match i.and_then(|i| norm(dirname(&f), i)) {
+                    Some(n) if self.repo.is_file(&n) => todo.push(n),
+                    // cargo stops on a missing one, unless it is optional; then
+                    // a file added there counts
+                    Some(n) => cg.add(n, "cargo"),
+                    None => cg.unresolve(
+                        "cargo-config-include",
+                        format!("{f}: an include that names no file of this repository"),
+                    ),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_dep(&mut self, manifest: &str, mdir: &str, p: &str) -> Result<(), GraphError> {
+        let m = manifest_in(mdir, p).ok_or_else(|| {
             GraphError::new(
                 "path-dep-leaves-repo",
                 format!("{manifest}: path dependency {p} leaves the repository"),
             )
         })?;
-        let m = if dep_dir.is_empty() {
-            "Cargo.toml".to_string()
-        } else {
-            format!("{dep_dir}/Cargo.toml")
-        };
-        self.walk(&m, false, cg)
+        self.todo.push((m, false));
+        Ok(())
     }
+
+    /// A crate named by [patch], [replace] or `paths`. Cargo may not use it for
+    /// this class, so one sieve cannot follow leaves only the class unresolved.
+    fn replacement(&mut self, file: &str, dir: &str, p: &Value, cg: &mut ClassGraph) {
+        match p.as_str().and_then(|p| manifest_in(dir, p)) {
+            Some(m) if self.repo.is_file(&m) => self.todo.push((m, false)),
+            _ => cg.unresolve(
+                "cargo-replacement",
+                format!("{file}: no crate of this repository at the replacement path {p}"),
+            ),
+        }
+    }
+}
+
+/// The manifest of the crate at path `p`, relative to `dir`.
+fn manifest_in(dir: &str, p: &str) -> Option<String> {
+    let d = norm(dir, p)?;
+    Some(
+        format!("{d}/Cargo.toml")
+            .trim_start_matches('/')
+            .to_string(),
+    )
 }
 
 /// The nearest manifest at or above `mdir` that declares [workspace].
@@ -501,8 +741,7 @@ fn workspace_root(repo: &Repo, mdir: &str, doc: &Value, honour_exclude: bool) ->
             format!("{mdir}/Cargo.toml")
         });
     }
-    if let Some(p) = doc
-        .get("package")
+    if let Some(p) = package(doc)
         .and_then(|p| p.get("workspace"))
         .and_then(Value::as_str)
     {
@@ -521,11 +760,9 @@ fn workspace_root(repo: &Repo, mdir: &str, doc: &Value, honour_exclude: bool) ->
         } else {
             format!("{d}/Cargo.toml")
         };
-        if let Ok(text) = repo.read(&m) {
-            if let Ok(v) = toml::from_str::<Value>(&text) {
-                if v.get("workspace").is_some() && !(honour_exclude && excludes(&v, &d, mdir)) {
-                    return Some(m);
-                }
+        if let Some(v) = repo.manifest(&m) {
+            if v.get("workspace").is_some() && !(honour_exclude && excludes(&v, &d, mdir)) {
+                return Some(m);
             }
         }
     }
@@ -557,13 +794,17 @@ fn metadata_component_paths(repo: &Repo, mdir: &str, v: &Value, cg: &mut ClassGr
 
 // ── Rust source scans ──────────────────────────────────────────────────────
 
-const STR: &str = r#""((?:[^"\\]|\\.)*)""#;
+const STR: &str = r#""((?:[^"\\]|\\(?s:.))*)""#;
 
 struct Res {
     path_attr: Regex,
     cfg_attr_path: Regex,
     include: Regex,
-    include_dir: Regex,
+    manifest_dir: Regex,
+    alias: Regex,
+    inline_mod: Regex,
+    mod_file: Regex,
+    generate: Regex,
     join_chain: Regex,
     join_lit: Regex,
     incbin: Regex,
@@ -575,11 +816,22 @@ fn res() -> &'static Res {
     R.get_or_init(|| Res {
         path_attr: Regex::new(&format!(r"#\s*\[\s*path\s*=\s*{STR}\s*\]")).unwrap(),
         cfg_attr_path: Regex::new(&format!(r"#\s*\[\s*cfg_attr\s*\((?:[^\]]*?)\bpath\s*=\s*{STR}")).unwrap(),
-        include: Regex::new(&format!(
-            r#"\binclude(?:_str|_bytes)?!\s*\(\s*({STR}|concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*{STR}\s*\)|[^)]*)\)"#
+        include: Regex::new(r"\binclude(_str|_bytes|_dir)?\s*!\s*[(\[{]").unwrap(),
+        manifest_dir: Regex::new(&format!(
+            r#"^concat!\s*\(\s*env!\s*\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*{STR}\s*,?\s*\)$"#
         ))
         .unwrap(),
-        include_dir: Regex::new(r"\binclude_dir!\s*\(\s*([^)]*)\)").unwrap(),
+        // a macro under another name hides every use of it
+        alias: Regex::new(
+            r"\binclude(?:_str|_bytes|_dir)?\s+as\s+\w|\bwit_bindgen\s*::\s*(?:\{[^}]*)?\bgenerate\s+as\s+\w",
+        )
+        .unwrap(),
+        inline_mod: Regex::new(
+            r"^\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub\s*(?:\([^)]*\)\s*)?)?mod\s+(?:r#)?\w+\s*\{",
+        )
+        .unwrap(),
+        mod_file: Regex::new(r"\bmod\s+(?:r#)?\w+\s*;").unwrap(),
+        generate: Regex::new(r"\bgenerate\s*!\s*[(\[{]").unwrap(),
         join_chain: Regex::new(r#"(?:\.join\(\s*"(?:[^"\\]|\\.)*"\s*\)\s*)+"#).unwrap(),
         join_lit: Regex::new(&format!(r"\.join\(\s*{STR}\s*\)")).unwrap(),
         incbin: Regex::new(r#"\.incbin\s+(?:\\?"([^"\\]*)\\?"|(\S+))"#).unwrap(),
@@ -587,15 +839,30 @@ fn res() -> &'static Res {
     })
 }
 
-/// Claim what one .rs file pulls in from elsewhere; return module files to walk.
+/// A source's text. One that is there but cannot be read hides what it pulls
+/// in, so its class always runs.
+fn read_source(repo: &Repo, file: &str, cg: &mut ClassGraph) -> Option<String> {
+    match repo.read(file) {
+        Ok(t) => Some(t),
+        // a link to nothing is reported by follow_symlinks
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            cg.unresolve("source-unreadable", format!("{file}: {e}"));
+            None
+        }
+    }
+}
+
+/// Claim what one .rs file pulls in from elsewhere; return the module files to
+/// walk, and whether each resolves its own modules in its own directory.
 fn scan_rs(
     repo: &Repo,
     file: &str,
     mdir: &str,
     crate_root: bool,
     cg: &mut ClassGraph,
-) -> Vec<String> {
-    let Ok(text) = repo.read(file) else {
+) -> Vec<(String, bool)> {
+    let Some(text) = read_source(repo, file, cg) else {
         return vec![];
     };
     let lexed = lex(&text);
@@ -604,71 +871,126 @@ fn scan_rs(
     let fdir = dirname(file);
     let mut out = Vec::new();
 
+    // A crate root (lib.rs, main.rs, a target root such as tests/it.rs) and a
+    // mod.rs resolve modules in their own directory; any other file in a
+    // directory named after it.
+    let stem = basename(file).trim_end_matches(".rs");
+    let subdir = if crate_root || ["lib", "main", "mod"].contains(&stem) {
+        fdir.to_string()
+    } else {
+        norm(fdir, stem).unwrap_or_default()
+    };
+    let Some((mods, scopes)) = module_decls(src) else {
+        cg.unresolve(
+            "source-too-complex",
+            format!("{file}: modules nested deeper than {MAX_NESTING}"),
+        );
+        return out;
+    };
+    if r.path_attr.find_iter(src).nth(MAX_PATH_ATTRS).is_some() {
+        cg.unresolve(
+            "source-too-complex",
+            format!("{file}: more than {MAX_PATH_ATTRS} #[path] attributes"),
+        );
+        return out;
+    }
+
     for re in [&r.path_attr, &r.cfg_attr_path] {
         for m in re.captures_iter(src) {
-            if lexed.in_literal(m.get(0).unwrap().start()) {
+            let at = m.get(0).unwrap();
+            if lexed.in_literal(at.start()) {
                 continue; // text inside a string literal is not an attribute
             }
             let lit = unescape(&m[1]);
-            if let Some(rel) = norm(fdir, &lit) {
-                if rel.ends_with(".rs") && repo.is_file(&rel) {
-                    out.push(rel.clone());
+            // In a file the path is relative to the file's directory; inside
+            // `mod a { .. }` to the directory of a's own modules.
+            let inner = scopes
+                .iter()
+                .filter(|(s, e, _)| *s <= at.start() && at.start() < *e)
+                .max_by_key(|(s, _, _)| *s);
+            let base = match inner {
+                Some((_, _, path)) => format!("{subdir}/{}", path.join("/")),
+                None => fdir.to_string(),
+            };
+            // a file that is not there is claimed all the same: this change
+            // may have deleted it
+            let rel = norm(base.trim_start_matches('/'), &lit);
+            // `#[path] mod a { .. }` only moves the modules inside a
+            if let Some(m) = r.inline_mod.find(&src[at.end()..]) {
+                let open = at.end() + m.end() - 1;
+                let end = matching(src.as_bytes(), open).unwrap_or(src.len());
+                if r.mod_file.is_match(&src[open..end]) {
+                    cg.unresolve("path-attr-unresolved", format!("{file}: #[path = {lit:?}]"));
                 }
-                if let Some(c) = repo.claim_for(Some(rel)) {
-                    cg.add(c, "path-attr");
-                }
+                continue;
+            }
+            let Some(rel) = rel else {
+                cg.unresolve("path-attr-unresolved", format!("{file}: #[path = {lit:?}]"));
+                continue;
+            };
+            if repo.is_file(&rel) {
+                out.push((rel.clone(), true));
+            }
+            if let Some(c) = repo.claim_for(Some(rel)) {
+                cg.add(c, "path-attr");
             }
         }
     }
+    if let Some(m) = r
+        .alias
+        .find_iter(src)
+        .find(|m| !lexed.in_literal(m.start()))
+    {
+        cg.unresolve("include-alias", format!("{file}: {}", m.as_str()));
+    }
+    let mut from = 0;
     for m in r.include.captures_iter(src) {
-        if lexed.in_literal(m.get(0).unwrap().start()) {
+        let at = m.get(0).unwrap();
+        if at.start() < from || lexed.in_literal(at.start()) {
             continue; // text inside a string literal is not a macro call
         }
-        let target = if let Some(l) = m.get(2) {
-            norm(fdir, &unescape(l.as_str()))
-        } else if let Some(l) = m.get(3) {
-            norm(mdir, unescape(l.as_str()).trim_start_matches('/'))
+        let kind = m.get(1).map_or("", |k| k.as_str());
+        let code = if kind == "_dir" {
+            "include-dir-unresolved"
         } else {
-            // The full, balanced argument: the regex stops at the first `)`.
-            let open = m.get(0).unwrap().start() + m[0].find('(').unwrap();
-            let full = matching(src.as_bytes(), open).map(|end| src[open + 1..end].trim());
-            if full.is_some_and(is_out_dir_include) {
-                continue; // generated by the build script, whose inputs are scanned
-            }
-            let arg = full.unwrap_or(m[1].trim());
+            "include-unresolved"
+        };
+        let Some(end) = matching(src.as_bytes(), at.end() - 1) else {
+            cg.unresolve(code, format!("{file}: unbalanced include{kind}!"));
+            break; // the class always runs: nothing more to find out
+        };
+        from = end;
+        let arg = src[at.end()..end].trim();
+        let lit = whole_literal(arg);
+        let target = if kind == "_dir" {
+            lit.map(|l| l.replacen("$CARGO_MANIFEST_DIR", "", 1))
+                .filter(|l| !l.contains('$'))
+                .map(|l| norm(mdir, l.trim_start_matches('/')))
+        } else if let Some(l) = lit {
+            Some(norm(fdir, &l))
+        } else if let Some(c) = r.manifest_dir.captures(arg) {
+            Some(norm(mdir, unescape(&c[1]).trim_start_matches('/')))
+        } else if is_out_dir_include(arg) {
+            continue; // generated by the build script, whose inputs are scanned
+        } else {
+            None
+        };
+        // `Some(None)`: a path that leaves the repository, and may come back
+        let Some(target @ Some(_)) = target else {
             cg.unresolve(
-                "include-unresolved",
+                code,
                 format!(
-                    "{file}: include!({})",
+                    "{file}: include{kind}!({})",
                     arg.chars().take(60).collect::<String>()
                 ),
             );
             continue;
         };
         if let Some(c) = repo.claim_for(target) {
-            cg.add(c, "include");
-        }
-    }
-    for m in r.include_dir.captures_iter(src) {
-        if lexed.in_literal(m.get(0).unwrap().start()) {
-            continue;
-        }
-        let arg = m[1].trim();
-        let lit = r.literal.captures(arg).map(|c| unescape(&c[1]));
-        match lit {
-            Some(l) if !l.replacen("$CARGO_MANIFEST_DIR", "", 1).contains('$') => {
-                let l = l.replacen("$CARGO_MANIFEST_DIR", "", 1);
-                if let Some(c) = repo.claim_for(norm(mdir, l.trim_start_matches('/'))) {
-                    cg.add(c, "include");
-                }
+            if kind.is_empty() && repo.is_file(&c) {
+                out.push((c.clone(), true)); // source: it can include more
             }
-            _ => cg.unresolve(
-                "include-dir-unresolved",
-                format!(
-                    "{file}: include_dir!({})",
-                    arg.chars().take(60).collect::<String>()
-                ),
-            ),
+            cg.add(c, "include");
         }
     }
     scan_generate(repo, file, src, mdir, cg);
@@ -687,13 +1009,24 @@ fn scan_rs(
         // A literal naming an existing repository path relative to the
         // package root (cargo's cwd for tests and the build): a runtime read.
         // A leading `/` is tried relative too: format!("{}/../x", env!("CARGO_MANIFEST_DIR")).
-        if !lit.is_empty() && !lit.contains(char::is_whitespace) {
+        if !lit.is_empty() && !lit.contains('\n') {
             // a leading `{}` or `{name}` placeholder stands for the manifest dir
             let after_placeholder = lit
                 .strip_prefix('{')
                 .and_then(|s| s.split_once('}'))
                 .map(|(_, rest)| rest)
                 .unwrap_or(&lit);
+            // a macro may look from `src/` (pest) or from the file itself
+            for base in [norm(mdir, "src"), Some(fdir.to_string())] {
+                let rel = base.and_then(|b| norm(&b, &lit));
+                if let Some(rel) = rel.filter(|r| !r.is_empty() && lit.starts_with("../")) {
+                    if repo.exists(&rel) {
+                        if let Some(c) = repo.claim_for(Some(rel)) {
+                            cg.add(c, "literal");
+                        }
+                    }
+                }
+            }
             for l in [
                 lit.as_str(),
                 lit.trim_start_matches('/'),
@@ -707,12 +1040,35 @@ fn scan_rs(
                         if let Some(c) = repo.claim_for(Some(rel)) {
                             cg.add(c, "literal");
                         }
-                    } else if l.contains('/') && !l.contains(['{', '}', '$', ':']) {
+                    } else if l.contains('/')
+                        && !l.contains(['{', '}', '$', ':'])
+                        && (!l.contains(char::is_whitespace) || l.starts_with("../"))
+                    {
                         // a path this change may have deleted: claim it exactly
                         cg.add(rel, "literal");
                     }
                 }
             }
+        }
+    }
+    let holes = lexed
+        .literals
+        .iter()
+        .map(|l| unescape(l))
+        .filter(|l| l.contains('{') && l.contains('/'));
+    for lit in holes {
+        if !cg.formats.insert((mdir.to_string(), lit.clone())) {
+            continue;
+        }
+        if cg.formats.len() > MAX_FORMATS {
+            cg.unresolve(
+                "source-too-complex",
+                format!("{file}: more than {MAX_FORMATS} format strings with a path"),
+            );
+            return out;
+        }
+        for rel in format_matches(repo, mdir, &lit) {
+            cg.add(rel, "literal");
         }
     }
     for m in r.join_chain.find_iter(src) {
@@ -730,17 +1086,9 @@ fn scan_rs(
         }
     }
 
-    // Module files this file loads. A crate root (lib.rs, main.rs, a target
-    // root such as tests/it.rs) and a mod.rs resolve in their own directory;
-    // any other file in a directory named after it. Inline `mod a { mod b; }`
-    // nests: b is at <dir>/a/b.rs.
-    let stem = basename(file).trim_end_matches(".rs");
-    let subdir = if crate_root || ["lib", "main", "mod"].contains(&stem) {
-        fdir.to_string()
-    } else {
-        norm(fdir, stem).unwrap_or_default()
-    };
-    for path in module_decls(src) {
+    // Module files this file loads. Inline `mod a { mod b; }` nests: b is at
+    // <dir>/a/b.rs.
+    for path in mods {
         let rel = path.join("/");
         for cand in [
             format!("{subdir}/{rel}.rs"),
@@ -748,19 +1096,53 @@ fn scan_rs(
         ] {
             let cand = cand.trim_start_matches('/').to_string();
             if repo.is_file(&cand) {
-                out.push(cand);
+                out.push((cand, false));
             }
         }
     }
     out
 }
 
+/// The value of an argument that is one string literal (and maybe a comma).
+fn whole_literal(arg: &str) -> Option<String> {
+    let arg = arg.strip_suffix(',').unwrap_or(arg).trim_end();
+    let m = res().literal.captures(arg)?;
+    (m.get(0)?.range() == (0..arg.len())).then(|| unescape(&m[1]))
+}
+
+/// The files a format string such as `../a/data/{n}.txt` can name. Each is
+/// claimed by itself: claiming the directory would count a file nobody has
+/// seen yet as known, and a new file must run everything.
+fn format_matches(repo: &Repo, mdir: &str, lit: &str) -> Vec<String> {
+    static HOLE: OnceLock<Regex> = OnceLock::new();
+    // a leading placeholder stands for the manifest directory
+    let lit = lit
+        .strip_prefix('{')
+        .and_then(|s| s.split_once('}'))
+        .map_or(lit, |(_, rest)| rest)
+        .trim_start_matches('/');
+    let fixed = lit.split('/').take_while(|c| !c.contains('{'));
+    if !lit.contains('{')
+        || lit.contains(['\n', '*', '?', '[', ':'])
+        || !fixed.clone().any(|c| !matches!(c, "" | "." | ".."))
+        || !repo.is_dir(&norm(mdir, &fixed.collect::<Vec<_>>().join("/")).unwrap_or_default())
+    {
+        return vec![];
+    }
+    let hole = HOLE.get_or_init(|| Regex::new(r"(?:\{[^{}/]*\})+").unwrap());
+    let pat = hole.replace_all(lit, "*");
+    let mut found = repo.glob(&format!("{mdir}/{pat}"));
+    found.retain(|p| repo.is_file(p));
+    found
+}
+
 /// Every out-of-line `mod name;` with the inline modules around it, as a
-/// path: `mod a { mod b; }` gives [a, b]. Strings in `code` are skipped when
-/// counting braces.
-fn module_decls(code: &str) -> Vec<Vec<String>> {
+/// path: `mod a { mod b; }` gives [a, b]; and the byte range and path of every
+/// inline module. Strings in `code` are skipped when counting braces.
+/// `None` when modules are nested deeper than [`MAX_NESTING`].
+fn module_decls(code: &str) -> Option<(Vec<Vec<String>>, Vec<Scope>)> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])").unwrap());
+    let re = RE.get_or_init(|| Regex::new(r"\bmod\s+(?:r#)?(\w+)\s*([;{])").unwrap());
     let decls: Vec<(usize, usize, String, bool)> = re
         .captures_iter(code)
         .map(|c| {
@@ -775,7 +1157,8 @@ fn module_decls(code: &str) -> Vec<Vec<String>> {
         .collect();
     let b = code.as_bytes();
     let (mut out, mut stack, mut depth, mut next) =
-        (Vec::new(), Vec::<(String, i32)>::new(), 0i32, 0usize);
+        (Vec::new(), Vec::<(String, i32, usize)>::new(), 0i32, 0usize);
+    let mut scopes: Vec<Scope> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         while next < decls.len() && decls[next].0 < i {
@@ -785,10 +1168,15 @@ fn module_decls(code: &str) -> Vec<Vec<String>> {
             let (_, brace_at, name, inline) = decls[next].clone();
             next += 1;
             if inline {
-                stack.push((name, depth + 1));
+                if stack.len() >= MAX_NESTING {
+                    return None;
+                }
+                scopes.push((brace_at, code.len(), vec![]));
+                stack.push((name, depth + 1, scopes.len() - 1));
+                scopes.last_mut().unwrap().2 = stack.iter().map(|(n, ..)| n.clone()).collect();
                 depth += 1;
             } else {
-                let mut p: Vec<String> = stack.iter().map(|(n, _)| n.clone()).collect();
+                let mut p: Vec<String> = stack.iter().map(|(n, ..)| n.clone()).collect();
                 p.push(name);
                 out.push(p);
             }
@@ -804,8 +1192,8 @@ fn module_decls(code: &str) -> Vec<Vec<String>> {
             }
             b'{' => depth += 1,
             b'}' => {
-                if stack.last().is_some_and(|(_, d)| *d == depth) {
-                    stack.pop();
+                if let Some((_, _, k)) = stack.pop_if(|(_, d, _)| *d == depth) {
+                    scopes[k].1 = i;
                 }
                 depth -= 1;
             }
@@ -813,8 +1201,16 @@ fn module_decls(code: &str) -> Vec<Vec<String>> {
         }
         i += 1;
     }
-    out
+    Some((out, scopes))
 }
+
+/// No source written by hand comes near these; past them the class always runs.
+const MAX_NESTING: usize = 64;
+const MAX_PATH_ATTRS: usize = 1000;
+const MAX_FORMATS: usize = 1000;
+
+/// Where an inline module begins and ends, and its path in the file.
+type Scope = (usize, usize, Vec<String>);
 
 /// Exactly `concat!(env!("OUT_DIR"), "<literal>")` with no `..` in the
 /// literal: a file the build script generated. Any other form that mentions
@@ -833,10 +1229,6 @@ fn is_out_dir_include(arg: &str) -> bool {
 /// the target when it is inside the repository, and leave the class
 /// unresolved when it is not. Repeats until no new claim appears (chains).
 fn follow_symlinks(repo: &Repo, cg: &mut ClassGraph) {
-    let root = repo
-        .root
-        .canonicalize()
-        .unwrap_or_else(|_| repo.root.clone());
     let mut done: BTreeSet<String> = BTreeSet::new();
     loop {
         let mut found: Vec<String> = Vec::new();
@@ -872,13 +1264,18 @@ fn follow_symlinks(repo: &Repo, cg: &mut ClassGraph) {
         }
         for s in found {
             done.insert(s.clone());
-            let target = repo.path(&s).canonicalize().ok().and_then(|t| {
-                t.strip_prefix(&root)
-                    .ok()
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-            });
+            // the same rule as for reading: what is refused there is not claimed here
+            let target = crate::repo::resolve(&repo.root, &s).ok();
             match target {
                 Some(rel) if !rel.is_empty() => {
+                    // the next link of a chain is an input as well
+                    let here = crate::repo::resolve(&repo.root, dirname(&s)).ok();
+                    let next = std::fs::read_link(repo.path(&s))
+                        .ok()
+                        .and_then(|t| crate::repo::norm(&here?, &crate::repo::slashed(&t)));
+                    if let Some(c) = repo.claim_for(next.filter(|n| !n.is_empty())) {
+                        cg.add(c, "symlink");
+                    }
                     if let Some(c) = repo.claim_for(Some(rel)) {
                         cg.add(c, "symlink");
                     }
@@ -892,28 +1289,68 @@ fn follow_symlinks(repo: &Repo, cg: &mut ClassGraph) {
     }
 }
 
+/// `#include "x.h"` in a claimed C, C++ or assembler file: the file named
+/// relative to the including one, and what that one includes. Headers found
+/// through an include path (`-I`) are not seen. Hand-written claims are left
+/// alone: they say themselves what the class reads.
+fn follow_c_includes(repo: &Repo, read: &mut BTreeSet<String>, cg: &mut ClassGraph) {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re =
+        RE.get_or_init(|| Regex::new(r#"(?m)^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)""#).unwrap());
+    let is_c = |f: &str| {
+        let ext = basename(f).rsplit_once('.').map_or("", |(_, e)| e);
+        [
+            "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx", "inc", "S", "s",
+        ]
+        .contains(&ext)
+    };
+    let mut todo: Vec<String> = Vec::new();
+    for (claim, src) in &cg.claims {
+        if *src == "hand" {
+            continue;
+        }
+        match claim.strip_suffix('/') {
+            Some(d) => todo.extend(repo.walk(d)),
+            None => todo.push(claim.clone()),
+        }
+    }
+    while let Some(f) = todo.pop() {
+        if !is_c(&f) || !read.insert(f.clone()) {
+            continue;
+        }
+        let Some(text) = read_source(repo, &f, cg) else {
+            continue;
+        };
+        for m in re.captures_iter(&text) {
+            let Some(rel) = norm(dirname(&f), &m[1]).filter(|r| repo.is_file(r)) else {
+                continue; // from an include path, or a system header
+            };
+            if !cg.claims_path(&rel) {
+                cg.add(rel.clone(), "c-include");
+            }
+            todo.push(rel);
+        }
+    }
+}
+
 /// `wit_bindgen::generate!` paths, found by brace matching so a nested
 /// `with: { .. }` before `path:` does not hide it.
 fn scan_generate(repo: &Repo, file: &str, src: &str, mdir: &str, cg: &mut ClassGraph) {
     let b = src.as_bytes();
     let mut from = 0;
-    while let Some(off) = src[from..].find("generate!") {
-        let start = from + off + "generate!".len();
-        from = start;
-        let mut i = start;
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= b.len() || !matches!(b[i], b'(' | b'{' | b'[') {
+    for m in res().generate.find_iter(src) {
+        if m.start() < from {
             continue;
         }
+        let i = m.end() - 1;
         let Some(end) = matching(b, i) else {
             cg.unresolve(
                 "generate-unbalanced",
                 format!("{file}: generate! with unbalanced delimiters"),
             );
-            continue;
+            break; // the class always runs: nothing more to find out
         };
+        from = end;
         let body = &src[i + 1..end];
         let inner = body.trim();
         let mut paths: Vec<String> = Vec::new();
@@ -1023,29 +1460,63 @@ fn top_level_value<'a>(s: &'a str, key: &str) -> Option<&'a str> {
 
 /// Every string literal in a build script that names a path is an input.
 fn scan_build_rs(repo: &Repo, file: &str, mdir: &str, cg: &mut ClassGraph) {
-    let Ok(text) = repo.read(file) else { return };
-    for lit in lex(&text).literals {
-        let lit = unescape(&lit)
-            .replace("cargo:rerun-if-changed=", "")
-            .replace("cargo::rerun-if-changed=", "");
+    let Some(text) = read_source(repo, file, cg) else {
+        return;
+    };
+    let literals: Vec<String> = lex(&text).literals.iter().map(|l| unescape(l)).collect();
+    // `rerun-if-changed={}` with the path as an argument
+    let mut open = false;
+    for line in literals.iter().flat_map(|l| l.lines()) {
+        let watched = ["cargo:", "cargo::"]
+            .iter()
+            .find_map(|p| line.strip_prefix(p)?.strip_prefix("rerun-if-changed="));
+        let lit = watched.unwrap_or(line);
+        // `rerun-if-changed={}/../x`: the placeholder is the package folder,
+        // or perhaps the top folder
+        let hole = lit
+            .strip_prefix('{')
+            .and_then(|s| s.split_once('}'))
+            .filter(|_| watched.is_some());
+        let lit = hole.map_or(lit, |(_, rest)| rest.trim_start_matches('/'));
         if lit.is_empty() {
+            open |= hole.is_some();
             continue;
         }
-        if lit.contains(['{', '}', '$', ' ', '\\'])
+        if lit.contains(['{', '}', '$', '\\'])
+            || (lit.contains(' ') && watched.is_none())
             || lit.starts_with('-')
             || lit.starts_with("cargo:")
         {
             continue;
         }
-        let Some(rel) = norm(mdir, &lit) else {
+        let Some(rel) = norm(mdir, lit) else {
             continue;
         };
+        let top = hole.and_then(|_| norm("", lit));
+        let rel = match top.filter(|t| !t.is_empty() && repo.exists(t)) {
+            Some(t) if !repo.exists(&rel) => t,
+            _ => rel,
+        };
+        if rel.is_empty() && watched.is_some() {
+            whole_repository(file, cg);
+        }
         if !rel.is_empty() && (repo.exists(&rel) || lit.contains('/')) {
             if let Some(c) = repo.claim_for(Some(rel)) {
                 cg.add(c, "build-rs");
             }
         }
     }
+    let up = |l: &String| l.starts_with("..") && norm(mdir, l).is_some_and(|r| r.is_empty());
+    if open && literals.iter().any(up) {
+        whole_repository(file, cg);
+    }
+}
+
+fn whole_repository(file: &str, cg: &mut ClassGraph) {
+    cg.unresolve(
+        "build-rs-whole-repository",
+        format!("{file}: the build script reads the repository's top folder"),
+    );
 }
 
 // ── Zephyr ─────────────────────────────────────────────────────────────────
@@ -1091,46 +1562,128 @@ fn walk_zephyr(
             .join("|");
         Some(Regex::new(&format!(r"\$\{{(?:{alt})\}}/([A-Za-z0-9_./-]+)")).unwrap())
     };
+    let is_cmake = |f: &str| basename(f) == "CMakeLists.txt" || f.ends_with(".cmake");
+    let mut todo: Vec<String> = Vec::new();
     for e in &entries {
-        let rel = norm(&mroot, e);
-        if let Some(c) = repo.claim_for(rel.clone()) {
-            cg.add(c, "zephyr");
-        }
-        let Some(rel) = rel else { continue };
-        if !repo.is_dir(&rel) {
+        let Some(rel) = norm(&mroot, e) else { continue };
+        if rel.is_empty() {
+            // `cmake: .`: the repository's own CMakeLists.txt and what it names
+            todo.push("CMakeLists.txt".into());
             continue;
         }
-        for f in repo.walk(&rel) {
-            let b = basename(&f);
-            if b == "CMakeLists.txt" || b.ends_with(".cmake") {
-                let Ok(src) = repo.read(&f) else { continue };
-                if let Some(re) = &var_re {
-                    for c in re.captures_iter(&src) {
-                        if let Some(cl) = repo.claim_for(norm(&mroot, &c[1])) {
-                            cg.add(cl, "zephyr");
-                        }
-                    }
-                }
-                // ./x and ../x tokens, relative to this CMake file, that exist:
-                // zephyr_library_sources(../drivers/foo.c) and the like.
-                for c in cmake_rel_re().captures_iter(&src) {
-                    if let Some(p) = norm(dirname(&f), &c[1]) {
-                        if !p.is_empty() && repo.exists(&p) {
-                            if let Some(cl) = repo.claim_for(Some(p)) {
-                                cg.add(cl, "zephyr");
-                            }
-                        }
-                    }
+        if let Some(c) = repo.claim_for(Some(rel.clone())) {
+            cg.add(c, "zephyr");
+        }
+        if repo.is_dir(&rel) {
+            todo.extend(repo.walk(&rel).into_iter().filter(|f| is_cmake(f)));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f.clone()) {
+            continue;
+        }
+        let Some(src) = read_source(repo, &f, cg) else {
+            continue;
+        };
+        if !cg.claims_path(&f) {
+            cg.add(f.clone(), "zephyr");
+        }
+        let src = cmake_code(&src);
+        // A CMake file that is named is read too, also under a claim.
+        let mut name = |p: String, cg: &mut ClassGraph| {
+            if repo.is_dir(&p) {
+                todo.extend(repo.walk(&p).into_iter().filter(|f| is_cmake(f)));
+            } else if is_cmake(&p) {
+                todo.push(p.clone());
+            }
+            if !cg.claims_path(&p) {
+                if let Some(cl) = repo.claim_for(Some(p)) {
+                    cg.add(cl, "zephyr");
                 }
             }
+        };
+        if let Some(re) = &var_re {
+            for p in re.captures_iter(&src).filter_map(|c| norm(&mroot, &c[1])) {
+                name(p, cg);
+            }
+        }
+        // Every token that names an existing path relative to this CMake file:
+        // zephyr_library_sources(../drivers/foo.c) and the like. A directory
+        // only when written as a path or given to a command that takes one: a
+        // word such as project(app) is not the directory app.
+        let mut takes_dir = false;
+        for c in cmake_token_re().captures_iter(&src) {
+            if let Some(command) = c.get(1) {
+                let command = command.as_str().to_ascii_lowercase();
+                takes_dir =
+                    command == "add_subdirectory" || command.ends_with("include_directories");
+                continue;
+            }
+            let (var, tok) = (c.get(2).is_some(), &c[3]);
+            let Some(p) = norm(dirname(&f), tok).filter(|p| !p.is_empty() && repo.exists(p)) else {
+                continue;
+            };
+            if repo.is_dir(&p) && !(takes_dir || var || tok.starts_with('.') || tok.contains('/')) {
+                continue;
+            }
+            name(p, cg);
         }
     }
     Ok(())
 }
 
-fn cmake_rel_re() -> &'static Regex {
-    static REL: OnceLock<Regex> = OnceLock::new();
-    REL.get_or_init(|| Regex::new(r"(?:^|[\s(])(\.\.?/[A-Za-z0-9_./-]+)").unwrap())
+/// A command name before `(`, or a word that may be a path.
+fn cmake_token_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"\b([A-Za-z_]\w*)\s*\(|(\$\{CMAKE_CURRENT_(?:SOURCE|LIST)_DIR\}/)?([A-Za-z0-9_.+-][A-Za-z0-9_./+-]*)"#,
+        )
+        .unwrap()
+    })
+}
+
+/// The length of a CMake bracket text (`[[ .. ]]`, `[=[ .. ]=]`) at the start
+/// of `s`; one without an end goes to the end of the file.
+fn bracket(s: &str) -> Option<usize> {
+    let inner = s.strip_prefix('[')?;
+    let level = inner.len() - inner.trim_start_matches('=').len();
+    inner[level..].strip_prefix('[')?;
+    let end = format!("]{}]", "=".repeat(level));
+    let from = level + 2;
+    Some(
+        s[from..]
+            .find(&end)
+            .map_or(s.len(), |k| from + k + end.len()),
+    )
+}
+
+/// A CMake file without its comments: `# ..` to the end of the line and
+/// `#[[ .. ]]`, neither inside a quoted argument.
+fn cmake_code(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut quoted = false;
+    let mut rest = src;
+    while let Some(c) = rest.chars().next() {
+        let mut n = c.len_utf8();
+        match c {
+            '\\' => n += rest[1..].chars().next().map_or(0, char::len_utf8),
+            '"' => quoted = !quoted,
+            // a bracket argument, [[ .. ]] or [=[ .. ]=], is plain text
+            '[' if !quoted => n = bracket(rest).unwrap_or(n),
+            '#' if !quoted => {
+                n = bracket(&rest[1..]).map_or(rest.find('\n').unwrap_or(rest.len()), |b| b + 1);
+                out.push(' ');
+                rest = &rest[n..];
+                continue;
+            }
+            _ => {}
+        }
+        out.push_str(&rest[..n]);
+        rest = &rest[n..];
+    }
+    out
 }
 
 // ── Bazel ──────────────────────────────────────────────────────────────────
@@ -1165,11 +1718,7 @@ fn bazel_code(repo: &Repo, build: &str) -> Result<String, GraphError> {
     let text = repo
         .read(build)
         .map_err(|e| GraphError::new("bazel-build-unreadable", format!("{build}: {e}")))?;
-    Ok(text
-        .lines()
-        .map(strip_hash_comment)
-        .collect::<Vec<_>>()
-        .join("\n"))
+    Ok(starlark(&text))
 }
 
 /// Every label in every literal `<attr> = [...]` list of a BUILD file. Any
@@ -1180,11 +1729,12 @@ fn bazel_attr_labels(
     attr: &str,
     err: &'static str,
 ) -> Result<Vec<String>, GraphError> {
-    let re = Regex::new(&format!(r"\b{attr}\s*=\s*")).unwrap();
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\b(srcs|hdrs|data|deps)\s*=\s*").unwrap());
     let b = code.as_bytes();
     let mut out = Vec::new();
-    for m in re.find_iter(code) {
-        let i = m.end();
+    for m in re.captures_iter(code).filter(|m| &m[1] == attr) {
+        let i = m.get(0).unwrap().end();
         let bad = |why: &str| GraphError::new(err, format!("{build}: {attr} {why}"));
         if i >= b.len() || b[i] != b'[' {
             return Err(bad("is not a literal list"));
@@ -1216,83 +1766,148 @@ fn label_path(pkg: &str, label: &str) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-/// A Bazel class: literal srcs, hdrs and data of the named BUILD files, and
-/// the literal inputs of every in-repository package their `deps` reach,
-/// transitively. An @external dep is not a repository input:
-/// MODULE.bazel and its lock select everything.
-fn bazel_walk(
-    repo: &Repo,
-    build: &str,
-    seen: &mut BTreeSet<String>,
-    cg: &mut ClassGraph,
-) -> Result<(), GraphError> {
-    if !seen.insert(build.to_string()) {
-        return Ok(());
-    }
+/// One BUILD file of a Bazel class: its literal srcs, hdrs, data and deps, and
+/// every other string in it that names a file or a target of this repository
+/// (`tools`, `compile_data`, `actual`, ...). Returns the BUILD files of the
+/// targets it names, to be read the same way. An @external label is not a
+/// repository input: MODULE.bazel and its lock select everything.
+fn bazel_walk(repo: &Repo, build: &str, cg: &mut ClassGraph) -> Result<Vec<String>, GraphError> {
+    static NOT_INPUT: OnceLock<Regex> = OnceLock::new();
+    static GLOB: OnceLock<Regex> = OnceLock::new();
     cg.add(build.to_string(), "bazel");
     let pkg = dirname(build).to_string();
-    for p in bazel_literal_srcs(repo, build)? {
-        cg.add(p, "bazel");
-    }
     let code = bazel_code(repo, build)?;
-    for attr in ["hdrs", "data"] {
-        for l in bazel_attr_labels(&code, build, attr, "bazel-deps-not-literal")? {
-            if !l.starts_with('@') {
-                match label_path(&pkg, &l) {
-                    Some(p) => cg.add(p, "bazel"),
-                    None => cg.unresolve(
-                        "bazel-label-leaves-repo",
-                        format!("{build}: {attr} label {l} leaves the repository"),
-                    ),
-                }
-            }
+    let mut labels = Vec::new();
+    for attr in ["hdrs", "data", "deps"] {
+        labels.extend(bazel_attr_labels(
+            &code,
+            build,
+            attr,
+            "bazel-deps-not-literal",
+        )?);
+    }
+    bazel_literal_srcs(repo, build)?;
+    labels.extend(bazel_attr_labels(
+        &code,
+        build,
+        "srcs",
+        "bazel-srcs-not-literal",
+    )?);
+    // also a file that is not there: this change may have deleted it
+    for p in labels.iter().filter(|l| !l.starts_with('@')) {
+        if let Some(p) = label_path(&pkg, p) {
+            cg.add(p, "bazel");
         }
     }
-    for l in bazel_attr_labels(&code, build, "deps", "bazel-deps-not-literal")? {
-        if l.starts_with('@') || !l.starts_with("//") {
-            continue; // external, or a target in this same package
+    if labels
+        .iter()
+        .any(|l| label_path(&pkg, l).is_none() && !l.starts_with('@'))
+    {
+        cg.unresolve(
+            "bazel-label-leaves-repo",
+            format!("{build}: a label leaves the repository"),
+        );
+    }
+    // Who may use a target, and the macros loaded (*.bzl selects everything).
+    let not_input = NOT_INPUT.get_or_init(|| {
+        Regex::new(r"\b(?:default_)?visibility\s*=\s*\[[^\]]*\]|\bload\s*\([^)]*\)").unwrap()
+    });
+    let rest = not_input.replace_all(&code, "");
+    let glob = GLOB.get_or_init(|| Regex::new(r"\bglob\s*\(").unwrap());
+    if glob.is_match(&rest) {
+        cg.unresolve("bazel-glob", format!("{build}: a glob outside srcs"));
+    }
+    let mut next = Vec::new();
+    for l in res().literal.captures_iter(&rest).map(|c| unescape(&c[1])) {
+        if l.starts_with("//conditions:") || l.starts_with("//visibility:") {
+            continue;
         }
-        let Some(dep_pkg) = norm("", l[2..].split(':').next().unwrap_or("")) else {
-            cg.unresolve(
-                "bazel-label-leaves-repo",
-                format!("{build}: dep {l} leaves the repository"),
-            );
+        let absolute = l.starts_with("//");
+        let Some(path) = label_path(&pkg, &l) else {
+            if absolute && !labels.contains(&l) {
+                cg.unresolve(
+                    "bazel-label-leaves-repo",
+                    format!("{build}: label {l} leaves the repository"),
+                );
+            }
             continue;
         };
-        // No whole-package claim: that would turn unknown files in the dep's
-        // package into claimed ones and switch off their fail-open. The
-        // recursion below claims the dep BUILD file and its literal inputs.
-        let dep_build = ["BUILD.bazel", "BUILD"]
+        let is_file = repo.is_file(&path);
+        if is_file {
+            cg.add(path.clone(), "bazel");
+        }
+        if !is_file && basename(&path).contains('.') && !l.contains(char::is_whitespace) {
+            cg.add(path, "bazel"); // the name of a file, maybe a deleted one
+        }
+        if !absolute {
+            continue; // a target of this package, or no label at all
+        }
+        // No whole-package claim: that would turn unknown files in the
+        // package into claimed ones and switch off their fail-open.
+        let dep_pkg = norm("", l[2..].split(':').next().unwrap_or("")).unwrap_or_default();
+        let found = ["BUILD.bazel", "BUILD"]
             .iter()
-            .map(|f| {
-                if dep_pkg.is_empty() {
-                    f.to_string()
-                } else {
-                    format!("{dep_pkg}/{f}")
-                }
-            })
+            .map(|f| format!("{dep_pkg}/{f}").trim_start_matches('/').to_string())
             .find(|f| repo.is_file(f));
-        match dep_build {
-            Some(f) => bazel_walk(repo, &f, seen, cg)?,
+        match found {
+            // a rule may have the name of a file beside it
+            Some(f) => next.push(f),
+            None if is_file => {}
             None => cg.unresolve(
                 "bazel-dep-no-build",
-                format!("{build}: dep {l} has no BUILD file in the repository"),
+                format!("{build}: {l} has no BUILD file in the repository"),
             ),
         }
     }
-    Ok(())
+    Ok(next)
 }
 
-fn strip_hash_comment(l: &str) -> &str {
-    let mut in_str = false;
-    for (i, c) in l.char_indices() {
-        match c {
-            '"' => in_str = !in_str,
-            '#' if !in_str => return &l[..i],
-            _ => {}
+/// A BUILD file without comments and with every string ('x', """x""", r"x")
+/// written as "x". A label of the main repository (`@//p:n`, `@@//p:n`)
+/// becomes `//p:n`.
+fn starlark(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'#' => i += text[i..].find('\n').unwrap_or(text.len() - i),
+            q @ (b'"' | b'\'') => {
+                let raw = i > 0
+                    && matches!(b[i - 1], b'r' | b'R')
+                    && (i < 2 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_'));
+                let n = if b[i..].starts_with(&[q, q, q]) { 3 } else { 1 };
+                let start = i + n;
+                let mut j = start;
+                while j < b.len() && !b[j..].starts_with(&[q, q, q][..n]) {
+                    j += if b[j] == b'\\' { 2 } else { 1 };
+                }
+                let body = text.get(start..j.min(b.len())).unwrap_or("");
+                let value = if raw {
+                    body.to_string()
+                } else {
+                    unescape(body)
+                };
+                let value = value
+                    .trim_start_matches('@')
+                    .strip_prefix("//")
+                    .map_or(value.clone(), |label| format!("//{label}"));
+                if raw {
+                    out.pop(); // the prefix
+                }
+                out.push('"');
+                out.push_str(&value.replace('\\', "\\\\").replace('"', "\\\""));
+                out.push('"');
+                i = j + n;
+            }
+            _ => {
+                let c = text[i..].chars().next().unwrap_or(' ');
+                out.push(c);
+                i += c.len_utf8();
+            }
         }
     }
-    l
+    out
 }
 
 /// A committed `bazel query` snapshot: its files claim their package
@@ -1317,7 +1932,19 @@ fn bazel_snapshot(
                 format!("{}: no files for {}", s.file, s.key),
             )
         })?;
-    for f in files.iter().filter_map(|f| f.as_str()) {
+    // a label, `./x` or an object would claim nothing, or a folder of the disk
+    let list = |v: &serde_json::Value| -> Option<Vec<String>> {
+        let one = |f: &serde_json::Value| {
+            let f = f.as_str()?;
+            (!f.is_empty() && norm("", f).as_deref() == Some(f)).then(|| f.to_string())
+        };
+        v.as_array()?.iter().map(one).collect()
+    };
+    let files = list(&serde_json::Value::Array(files.clone())).ok_or_else(|| {
+        let why = "`files` holds more than paths from the repository's top folder";
+        GraphError::new("bazel-snapshot-unreadable", format!("{}: {why}", s.file))
+    })?;
+    for f in &files {
         let d = dirname(f);
         cg.add(
             if d.is_empty() {
@@ -1328,15 +1955,13 @@ fn bazel_snapshot(
             "bazel",
         );
     }
-    let fp_files: Vec<String> = snap["fingerprint_files"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if bazel_fingerprint(repo, &fp_files) != snap["fingerprint"].as_str().unwrap_or("") {
+    let fp_files = list(&snap["fingerprint_files"]).unwrap_or_default();
+    if !fp_files.iter().any(|f| repo.is_file(f)) {
+        cg.unresolve(
+            "bazel-snapshot-stale",
+            format!("{}: `fingerprint_files` names no file", s.file),
+        );
+    } else if bazel_fingerprint(repo, &fp_files) != snap["fingerprint"].as_str().unwrap_or("") {
         cg.unresolve(
             "bazel-snapshot-stale",
             format!(
@@ -1356,7 +1981,7 @@ pub fn bazel_fingerprint(repo: &Repo, files: &[String]) -> String {
     for f in sorted {
         h.update(f.as_bytes());
         h.update(b"\0");
-        match std::fs::read(repo.path(&f)) {
+        match repo.bytes(&f) {
             Ok(b) => h.update(&b),
             Err(_) => h.update(b"<missing>"),
         }
@@ -1438,7 +2063,12 @@ mod tests {
             std::fs::create_dir_all(fp.parent().unwrap()).unwrap();
             std::fs::write(fp, body).unwrap();
         }
-        Repo { root, git: false }
+        Repo {
+            root,
+            git: false,
+            commit: None,
+            names: None,
+        }
     }
 
     #[test]
@@ -1477,9 +2107,13 @@ mod tests {
             &[("app/BUILD.bazel", "cc_binary(name=\"a\", srcs=[\"a.cc\"], deps=[\"//../outside:x\"], data=[\"//../../etc:passwd\"])\n")],
         );
         let mut cg = ClassGraph::default();
-        let mut seen = BTreeSet::new();
-        bazel_walk(&repo, "app/BUILD.bazel", &mut seen, &mut cg).unwrap();
-        assert_eq!(cg.unresolved.len(), 2, "{:?}", cg.unresolved);
+        let next = bazel_walk(&repo, "app/BUILD.bazel", &mut cg).unwrap();
+        assert!(next.is_empty(), "{next:?}");
+        assert!(!cg.unresolved.is_empty());
+        assert!(cg
+            .unresolved
+            .iter()
+            .all(|u| u.code == "bazel-label-leaves-repo"));
         assert!(
             cg.claims
                 .keys()
@@ -1487,19 +2121,14 @@ mod tests {
             "{:?}",
             cg.claims
         );
-        assert_eq!(
-            seen.len(),
-            1,
-            "a BUILD file outside the repository was read: {seen:?}"
-        );
         assert_eq!(label_path("", "//../x:y"), None);
         assert_eq!(label_path("p", ":n").as_deref(), Some("p/n"));
     }
 
     #[test]
     fn module_decls_track_inline_nesting() {
-        let d = module_decls("mod a { mod b; fn f() { let s = \"}\"; } mod c { mod d; } } mod e; #[cfg(x)] mod g; mod h; mod i;");
-        let got: Vec<String> = d.iter().map(|p| p.join("/")).collect();
+        let d = module_decls("mod a { mod b; fn f() { let s = \"}\"; } mod c { mod d; } } mod e; #[cfg(x)] mod g; mod h; mod i;").unwrap();
+        let got: Vec<String> = d.0.iter().map(|p| p.join("/")).collect();
         assert_eq!(got, ["a/b", "a/c/d", "e", "g", "h", "i"]);
     }
 

@@ -69,6 +69,41 @@ fn config(spec: &Value, gates: &Value) -> String {
     t
 }
 
+/// Named by a case, not in its tree.
+const CHANGED: &[&str] = &["wit/hal/mmio.wit"];
+/// The cases that delete or rename a file; the corpus wants fewer classes.
+const DELETES: &[&str] = &["047-git-delete", "048-git-rename-into-docs"];
+
+/// The corpus says which class a file belongs to. Since DD-012 a class only
+/// skips what its own `not_read` lists, so every class lists what the graph
+/// gives to any class (its own claims win) and the markdown files.
+fn add_not_read(cfg: &Path, dir: &Path, gates: &Value) {
+    let o = Command::new(BIN)
+        .args(["graph", "--config"])
+        .arg(cfg)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let mut all: BTreeSet<String> = BTreeSet::new();
+    if let Ok(g) = serde_json::from_slice::<Value>(&o.stdout) {
+        for c in g["classes"].as_object().into_iter().flatten() {
+            all.extend(
+                strs(&c.1["files"])
+                    .into_iter()
+                    .filter(|f| dir.join(f).exists()),
+            );
+        }
+    }
+    all.extend(["README.md", "docs/guide.md", "docs/named.md", "docs/sem.md"].map(String::from));
+    let list = toml_list(&all.into_iter().collect::<Vec<_>>());
+    let mut t = fs::read_to_string(cfg).unwrap();
+    for name in gates.as_object().unwrap().keys() {
+        let head = format!("[class.{name}]\n");
+        t = t.replace(&head, &format!("{head}not_read = {list}\n"));
+    }
+    fs::write(cfg, t).unwrap();
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
         .args([
@@ -229,18 +264,31 @@ fn run_classify(
     if v["schema"] != "sieve.classify.v1" {
         return Err(format!("schema {}", v["schema"]));
     }
-    let selected: BTreeSet<String> = v["classes"]
+    let selected: BTreeSet<String> = v["report"]["classes"]
         .as_object()
         .unwrap()
         .iter()
         .filter(|(_, b)| b.as_bool() == Some(true))
         .map(|(k, _)| k.clone())
         .collect();
-    let keys: BTreeSet<String> = v["classes"].as_object().unwrap().keys().cloned().collect();
+    let on = v["classes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|c| c == true);
+    if v["run_all"] != true || !on {
+        return Err(format!("an output says skip: {v}"));
+    }
+    let keys: BTreeSet<String> = v["report"]["classes"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
     if &keys != all {
         return Err(format!("classes {keys:?} != configured {all:?}"));
     }
-    if v["run_all"] == true && &selected != all {
+    if v["report"]["run_all"] == true && &selected != all {
         return Err("run_all true but not every class selected".into());
     }
     let reason = v["reason"].as_str().unwrap_or("").to_string();
@@ -251,7 +299,7 @@ fn run_classify(
         ));
     }
 
-    // github-output: the same verdict through $GITHUB_OUTPUT
+    // github-output: no line says skip (REQ-051), through $GITHUB_OUTPUT
     let out = dir.parent().unwrap().join(format!(
         "{}.github_output",
         dir.file_name().unwrap().to_string_lossy()
@@ -273,11 +321,11 @@ fn run_classify(
     let gh: BTreeSet<String> = written
         .lines()
         .filter_map(|l| l.split_once('='))
-        .filter(|(k, v)| *k != "run_all" && *v == "true")
+        .filter(|(k, v)| !["run_all", "compared"].contains(k) && *v == "true")
         .map(|(k, _)| k.to_string())
         .collect();
-    if gh != selected {
-        return Err(format!("github-output selects {gh:?}, json {selected:?}"));
+    if &gh != all {
+        return Err(format!("github-output selects {gh:?}, not every class"));
     }
     if warning != String::from_utf8_lossy(&o2.stdout).contains("::warning") {
         return Err("github-output and json disagree on the warning".into());
@@ -302,6 +350,14 @@ fn check_case(
     fs::write(&cfg, config(spec, gates)).unwrap();
     let dir = scratch.join(name);
     write_tree(&dir, fixture, case);
+    add_not_read(&cfg, &dir, gates);
+    // git mode reads the config from the commit
+    let cfg = if case["input"]["mode"] == "git" {
+        fs::copy(&cfg, dir.join("sieve.toml")).unwrap();
+        PathBuf::from("sieve.toml")
+    } else {
+        cfg
+    };
     git(&dir, &["init", "-q"]);
     git(&dir, &["add", "-A"]);
     git(&dir, &["commit", "-q", "-m", "base"]);
@@ -318,6 +374,16 @@ fn check_case(
     match mode {
         "paths" => {
             fs::write(&paths_file, strs(&input["paths"]).join("\n")).unwrap();
+            // the case is about a changed file; one that is not there counts
+            // as deleted
+            for p in strs(&input["paths"])
+                .iter()
+                .filter(|p| CHANGED.contains(&p.as_str()))
+            {
+                fs::create_dir_all(dir.join(p).parent().unwrap()).unwrap();
+                fs::write(dir.join(p), "").unwrap();
+                git(&dir, &["add", p]);
+            }
             args.extend([
                 "--paths-file".into(),
                 paths_file.to_string_lossy().into_owned(),
@@ -373,6 +439,12 @@ fn check_case(
         all.clone()
     } else {
         strs(&expect["selected"]).into_iter().collect()
+    };
+    // REQ-048: a deleted file selects every class with a build graph
+    let want = if DELETES.contains(&name) {
+        all.clone()
+    } else {
+        want
     };
     let got = run_classify(&dir, &cfg, &args, &env, &all)?;
     if got.selected != want {

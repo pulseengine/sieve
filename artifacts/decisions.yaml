@@ -266,3 +266,92 @@ artifacts:
     links:
       - {type: satisfies, target: REQ-025}
       - {type: satisfies, target: REQ-041}
+
+  - id: DD-011
+    type: design-decision
+    title: An unknown form counts as an input or a finding, never as nothing
+    status: implemented
+    release: v0.6.0
+    description: >
+      The graph scans text forms and cannot know every one. Where sieve sees a
+      form it does not follow, it marks the class unresolved; where a check
+      sees one, it fails. Files a format string can name are claimed one by
+      one and not by directory, because a claimed directory would count a file
+      nobody has seen as known and switch off the rule that an unknown path
+      runs everything.
+    fields:
+      rationale: >
+        Rejected: a full parser for Rust, Starlark and CMake (large, and still
+        blind to paths built at run time), and claiming directories (wider and
+        less safe at once). Cost: some setups that passed now need a plain
+        form or an entry in the config.
+    links:
+      - {type: satisfies, target: REQ-045}
+      - {type: satisfies, target: REQ-046}
+
+  - id: DD-012
+    type: design-decision
+    title: Only the class itself can say that it does not read a file
+    status: implemented
+    release: v0.6.0
+    description: >
+      A class is left out of a change only if every changed path is on its own
+      not_read list or on [inert], and its graph does not claim the path. That
+      another class claims the path no longer counts, nor that the path is a
+      markdown file. The build graph and the search for a document's name can
+      only add runs.
+    fields:
+      rationale: >
+        Two independent readers found more than seventy written forms of an input
+        that the graph missed. Each miss was silent, because a claim by another
+        class stood in for the missing knowledge. No list of forms ends that.
+        A list written by the owner is one place to read and to test.
+        Rejected: following more forms alone; treating any run-time read as
+        unresolved (76 of 798 Rust files in kiln have one, so every class
+        would always run). Cost: a class without a not_read list is skipped for
+        inert files only. Over the last 150 changes kiln kept all 46 skips
+        without a new entry; gale's zephyr class went from 41 to 2 until it
+        writes its list.
+    links:
+      - {type: satisfies, target: REQ-047}
+
+  - id: DD-013
+    type: design-decision
+    title: Scoped workflow edits are removed
+    status: implemented
+    release: v0.6.0
+    description: >
+      Every change under .github/ runs everything. The code behind
+      scope_leaf_edits (REQ-030, REQ-035, REQ-036, REQ-038) is gone, about 3,600
+      lines with the reader of shell scripts. true and false are accepted and do
+      nothing, because two repositories carry the key.
+    fields:
+      rationale: >
+        The logic decided from the workflow text which jobs an edit concerns, and
+        no independent reader had looked at it. A smaller program is what the
+        last review of v0.6.0 can cover. Rejected: keeping it behind a value of
+        its own, because then it is part of what can skip a job.
+    links:
+      - {type: satisfies, target: REQ-047}
+      - {type: satisfies, target: REQ-050}
+
+  - id: DD-014
+    type: design-decision
+    title: v0.6.0 never says skip
+    status: implemented
+    release: v0.6.0
+    description: >
+      sieve reports what it would have selected and says run for every job. Skipping
+      comes back, if at all, as a project of its own with its own decision.
+    fields:
+      rationale: >
+        The last independent review found a job that is skipped although it turns
+        red: cargo reads the manifests of all workspace members, and a version
+        requirement in one member changes what another is built with. The proof
+        asked for a not_read entry passed too, so nothing would have warned the
+        owner of the list. That review was agreed beforehand as the last one,
+        with this outcome for a wrong skip. Rejected: fixing this one cause and
+        releasing with skips, because the review before it had also found
+        wrong skips; a switch to turn skips on, because it would be used.
+    links:
+      - {type: satisfies, target: REQ-051}
